@@ -5,59 +5,6 @@
 //! — no serde dependency for two keys. Saves are best-effort: preferences
 //! are cosmetic, so failures are silent.
 
-/// Serializes config file access. Reentrant: tests hold it across a
-/// whole test body while production code inside (`save` from a save
-/// flow) takes it again on the same thread — and `save`/`load` take it
-/// internally, so no caller can write the config file unserialized
-/// (test-suite config files were getting cross-written). Hand-rolled:
-/// `std::sync::ReentrantLock` is unstable at this toolchain.
-pub static CONFIG_ENV_LOCK: ReentrantFlag = ReentrantFlag {
-    owner: std::sync::Mutex::new(None),
-    signal: std::sync::Condvar::new(),
-};
-
-pub struct ReentrantFlag {
-    owner: std::sync::Mutex<Option<std::thread::ThreadId>>,
-    signal: std::sync::Condvar,
-}
-
-impl ReentrantFlag {
-    pub fn lock(&self) -> ReentrantGuard<'_> {
-        let id = std::thread::current().id();
-        let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
-        if *owner == Some(id) {
-            // same-thread re-entry: the outermost guard releases
-            return ReentrantGuard {
-                flag: self,
-                top: false,
-            };
-        }
-        while owner.is_some() {
-            owner = self.signal.wait(owner).unwrap_or_else(|e| e.into_inner());
-        }
-        *owner = Some(id);
-        ReentrantGuard {
-            flag: self,
-            top: true,
-        }
-    }
-}
-
-pub struct ReentrantGuard<'a> {
-    flag: &'a ReentrantFlag,
-    top: bool,
-}
-
-impl Drop for ReentrantGuard<'_> {
-    fn drop(&mut self) {
-        if self.top {
-            let mut owner = self.flag.owner.lock().unwrap_or_else(|e| e.into_inner());
-            *owner = None;
-            self.flag.signal.notify_all();
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// Vim modal editing; false = Regular notepad-style editing.
@@ -86,10 +33,8 @@ pub const RECENT_CAP: usize = 8;
 impl Config {
     pub fn path() -> std::path::PathBuf {
         #[cfg(test)]
-        if let Ok(g) = CONFIG_PATH_OVERRIDE.lock() {
-            if let Some(p) = g.as_ref() {
-                return p.clone();
-            }
+        if let Some(p) = CONFIG_PATH_OVERRIDE.with(|c| c.borrow().clone()) {
+            return p;
         }
         if let Ok(p) = std::env::var("DBML_UI_CONFIG") {
             return std::path::PathBuf::from(p);
@@ -122,7 +67,6 @@ impl Config {
     }
 
     pub fn load() -> Config {
-        let _g = CONFIG_ENV_LOCK.lock();
         let mut c = Config::default();
         let Ok(text) = std::fs::read_to_string(Self::path()) else {
             return c;
@@ -147,14 +91,11 @@ impl Config {
     }
 
     pub fn save(&self) {
-        {
-            let _g = CONFIG_ENV_LOCK.lock();
-            let p = Self::path();
-            if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(p, self.to_text());
+        let p = Self::path();
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
         }
+        let _ = std::fs::write(p, self.to_text());
     }
 
     /// Push to the front, dropping duplicates and overflowing entries.
@@ -165,27 +106,31 @@ impl Config {
     }
 }
 
-/// Test-only config path override. Process env mutation (`set_var`) is
-/// not thread-safe on Unix — it can corrupt a concurrent `getenv` read
-/// anywhere in the process, which flaked config asserts ~30% of full
-/// runs even with every writer serialized by CONFIG_ENV_LOCK. Tests that
-/// need a private config set this instead; no env, no cross-thread race.
+// Test-only config path override. Process env mutation (`set_var`) is
+// not thread-safe on Unix — it can corrupt a concurrent `getenv` read
+// anywhere in the process, which flaked config asserts ~30% of full
+// runs. Tests that need a private config set this instead; no env, no
+// cross-thread race. Thread-local too: parallel tests each get their
+// own slot, so two tests holding overrides never fight over one
+// process-global path (which is what the old CONFIG_ENV_LOCK
+// serialization worked around).
 #[cfg(test)]
-static CONFIG_PATH_OVERRIDE: std::sync::Mutex<Option<std::path::PathBuf>> =
-    std::sync::Mutex::new(None);
+thread_local! {
+    static CONFIG_PATH_OVERRIDE: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
 
+/// Redirect the config path for this test thread (call `clear_…` — or
+/// let `app::test_paths`' guard do it — before the test ends, or later
+/// tests inherit the path).
 #[cfg(test)]
 pub fn set_config_path_override(p: std::path::PathBuf) {
-    *CONFIG_PATH_OVERRIDE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(p);
+    CONFIG_PATH_OVERRIDE.with(|c| *c.borrow_mut() = Some(p));
 }
 
 #[cfg(test)]
 pub fn clear_config_path_override() {
-    *CONFIG_PATH_OVERRIDE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
+    CONFIG_PATH_OVERRIDE.with(|c| *c.borrow_mut() = None);
 }
 
 #[cfg(test)]
@@ -193,18 +138,12 @@ mod tests {
     use super::*;
 
     #[test]
-    #[allow(unsafe_code)]
     fn roundtrip_and_recent_rules() {
-        let _g = super::CONFIG_ENV_LOCK.lock();
         let dir = std::env::temp_dir().join(format!("dbml-ui-cfg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("config");
         // keep test writes out of the real config
-        //
-        // SAFETY: Should fit the safety criteria of `set_var`.
-        unsafe {
-            std::env::set_var("DBML_UI_CONFIG", &path);
-        }
+        set_config_path_override(path.clone());
 
         let mut c = Config {
             vim: false,
@@ -224,32 +163,17 @@ mod tests {
         assert_eq!(c.recent.len(), RECENT_CAP);
         assert_eq!(c.recent[0], "f11");
 
-        // SAFETY: Should fit the safety criteria of `remove_var`.
-        unsafe {
-            std::env::remove_var("DBML_UI_CONFIG");
-        }
+        clear_config_path_override();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    #[allow(unsafe_code)]
     fn missing_file_is_default_vim() {
-        let _g = super::CONFIG_ENV_LOCK.lock();
         // keep test writes out of the real config
-        //
-        // SAFETY: Should fit the safety criteria of `set_var`.
-        unsafe {
-            std::env::set_var(
-                "DBML_UI_CONFIG",
-                std::env::temp_dir().join("dbml-ui-cfg-missing-none"),
-            );
-        }
+        set_config_path_override(std::env::temp_dir().join("dbml-ui-cfg-missing-none"));
 
         assert_eq!(Config::load(), Config::default());
 
-        // SAFETY: Should fit the safety criteria of `remove_var`.
-        unsafe {
-            std::env::remove_var("DBML_UI_CONFIG");
-        }
+        clear_config_path_override();
     }
 }

@@ -17,13 +17,12 @@ license texts are included verbatim in `fonts/`:
 
 ## Vendored crate sources (in `vendor/`)
 
-Two iced crates are vendored with small local patches and compiled from
+One iced crate is vendored with a small local patch and compiled from
 this repository:
 
-- `vendor/iced_tiny_skia` and `vendor/iced_wgpu` — MIT, copyright
-  The Iced Developers. Each vendored copy carries the upstream MIT text
-  (`vendor/*/LICENSE`); the patches are additions to MIT-licensed code
-  and stay under MIT.
+- `vendor/iced_wgpu` — MIT, copyright The Iced Developers. The vendored
+  copy carries the upstream MIT text (`vendor/iced_wgpu/LICENSE`); the
+  patch is an addition to MIT-licensed code and stays under MIT.
 
 ## Dependencies
 

@@ -59,6 +59,10 @@ pub struct Session {
 /// `$DBML_UI_SESSION`, else the config dir's `session` file (next to the
 /// config key=value store).
 pub fn path() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(p) = SESSION_PATH_OVERRIDE.with(|c| c.borrow().clone()) {
+        return p;
+    }
     if let Ok(p) = std::env::var("DBML_UI_SESSION") {
         return std::path::PathBuf::from(p);
     }
@@ -69,6 +73,25 @@ pub fn path() -> std::path::PathBuf {
             std::path::PathBuf::from(home).join(".config")
         });
     dir.join("dbml-ui").join("session")
+}
+
+// Test-only session path override — the thread-local twin of
+// `config::set_config_path_override`: no env mutation (not thread-safe
+// on Unix), and parallel tests each get their own slot.
+#[cfg(test)]
+thread_local! {
+    static SESSION_PATH_OVERRIDE: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub fn set_session_path_override(p: std::path::PathBuf) {
+    SESSION_PATH_OVERRIDE.with(|c| *c.borrow_mut() = Some(p));
+}
+
+#[cfg(test)]
+pub fn clear_session_path_override() {
+    SESSION_PATH_OVERRIDE.with(|c| *c.borrow_mut() = None);
 }
 
 /// Atomic write (tmp + rename): a process dying mid-write can never leave
