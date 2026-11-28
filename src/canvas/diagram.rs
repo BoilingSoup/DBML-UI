@@ -137,23 +137,35 @@ const SHAPE_REFERENCE_SIZE: f32 = 20.0;
 fn shaper() -> std::sync::MutexGuard<'static, TextShaper> {
     static SHAPER: std::sync::OnceLock<std::sync::Mutex<TextShaper>> = std::sync::OnceLock::new();
     let mutex = SHAPER.get_or_init(|| {
-        // replicate the fontdb iced builds at boot: the four app blobs in
-        // Settings.fonts order, then the system scan FontSystem::new()
-        // performs — family/weight resolution therefore matches the
-        // renderer's exactly
-        let mut font_system = cosmic_text::FontSystem::new();
-        for bytes in [
-            dbml_ui::MONO_TTF,
-            dbml_ui::MONO_TTF_BOLD,
-            dbml_ui::FIRA_SANS_BOLD,
-            dbml_ui::FIRA_SANS_SEMIBOLD,
-        ] {
-            font_system
-                .db_mut()
-                .load_font_source(cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(
-                    bytes.to_vec(),
-                )));
-        }
+        // replicate the fontdb iced builds at boot — embedded fonts only,
+        // NO system scan (iced 0.14's renderer builds new_with_fonts from
+        // the embedded set, and the app's four blobs load into it) — and
+        // pin SansSerif to the embedded Fira Sans (main.rs). The db must
+        // resolve identically to the renderer's, or every live-measured
+        // position (row icon clusters, header glyphs) overshoots or
+        // undershoots the drawn text. FIRA_SANS_REGULAR comes from iced's
+        // fira-sans feature (iced_graphics::text) — the app's own blob
+        // list only carries the bold/semibold weights, and a normal-
+        // weight measurement falling to the bold blob overshoots by ~9px
+        // on a table title.
+        let mut font_system = cosmic_text::FontSystem::new_with_fonts([
+            cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(
+                iced::advanced::graphics::text::FIRA_SANS_REGULAR.to_vec(),
+            )),
+            cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(
+                dbml_ui::MONO_TTF.to_vec(),
+            )),
+            cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(
+                dbml_ui::MONO_TTF_BOLD.to_vec(),
+            )),
+            cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(
+                dbml_ui::FIRA_SANS_BOLD.to_vec(),
+            )),
+            cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(
+                dbml_ui::FIRA_SANS_SEMIBOLD.to_vec(),
+            )),
+        ]);
+        font_system.db_mut().set_sans_serif_family("Fira Sans");
         std::sync::Mutex::new(TextShaper {
             font_system,
             cache: HashMap::new(),
@@ -1114,6 +1126,12 @@ fn paint(frame: &mut canvas::Frame, layout: &Layout, zoom: f32, pan: Vector, hs:
                             continue;
                         }
                         frame.with_clip(*sliver, |f| {
+                            // iced 0.14's with_clip only CLIPS — the 0.13
+                            // vendored draft pre-translated the sub-frame to
+                            // the clip origin, which the counter-shifted
+                            // coordinates below are written against.
+                            // Restore that translation explicitly.
+                            f.translate(Vector::new(sliver.x, sliver.y));
                             // the draft frame's origin is the sliver's:
                             // paint the table shifted back under it
                             paint_table(
@@ -3207,8 +3225,16 @@ mod interaction_tests {
                 delta: mouse::ScrollDelta::Lines { x: 0.0, y: 2.0 },
             }),
         ] {
-            let action = d.update(&mut (), &event, BOUNDS, Cursor::Available(outside));
-            assert!(action.is_none(), "{action:?}");
+            // master's contract, carried over: presses/wheels outside the
+            // canvas publish NO message. The capture itself is expected —
+            // master's update returned (Captured, None) for the same
+            // events — so the assertion checks the message, not the Action.
+            let message = d
+                .update(&mut (), &event, BOUNDS, Cursor::Available(outside))
+                .map(Action::into_inner)
+                .map(|(message, _, _)| message)
+                .flatten();
+            assert!(message.is_none(), "{message:?}");
         }
     }
 
@@ -3341,6 +3367,10 @@ enum PopupEntry {
     /// A `• key: value` bullet — key gray-300, value orange-300 (their
     /// li spans), truncating instead of wrapping.
     Bullet(String, Color, String, Color),
+    /// A `• text` bullet — one colored run (the Indexes section's
+    /// index expressions: `• (id, channel)`), truncating instead of
+    /// wrapping.
+    BulletText(String, Color),
 }
 
 struct PopupSection {
@@ -3376,10 +3406,42 @@ fn note_section(note: &str, wrap_cols: usize, divider_before: bool) -> PopupSect
     }
 }
 
+/// The table's indexes from their engine's latest reply, when any —
+/// matched by the interpreted name against the box's display title.
+fn table_indexes<'a>(
+    tables: &'a [dbml_ui::dbml::boa_diag::BoaTable],
+    title: &str,
+) -> Option<&'a dbml_ui::dbml::boa_diag::BoaTable> {
+    tables.iter().find(|t| t.name == title && !t.indexes.is_empty())
+}
+
+/// The Indexes section (their table tooltip's index list): py-1 label +
+/// pl-4 disc bullets + pb-1.5, like Custom Properties. Each bullet is
+/// the engine's interpreted `table.indexes` entry rendered `(id,
+/// channel)` in the type orange — explicit blocks AND their
+/// interpret-time composite-pk synthesis ride along verbatim (the two
+/// identical bullets on a table with a pk block and ≥2 `[pk]` columns).
+/// `sortOrder` drops: the card shows the bare column list.
+fn indexes_section(t: &dbml_ui::dbml::boa_diag::BoaTable, divider_before: bool) -> PopupSection {
+    PopupSection {
+        label: "Indexes",
+        label_sub: None,
+        entries: t
+            .indexes
+            .iter()
+            .map(|ix| PopupEntry::BulletText(format!("({})", ix.columns.join(", ")), TYPE_ORANGE))
+            .collect(),
+        pitch: POPUP_RELAXED_H,
+        pad_top: 4.0,
+        label_pad_bottom: 4.0,
+        pad_bottom: 6.0,
+        divider_before,
+    }
+}
+
 /// The Custom Properties section (their TooltipCustomPropertySection:
 /// py-1 label + pl-4 disc bullets + pb-1.5).
-fn custom_props_section(custom: &[(String, String)], divider_before: bool) -> PopupSection {
-    PopupSection {
+fn custom_props_section(custom: &[(String, String)], divider_before: bool) -> PopupSection {    PopupSection {
         label: "Custom Properties",
         label_sub: None,
         entries: custom
@@ -3515,6 +3577,11 @@ fn popup_layout(
                             + 6.6 * k
                             + est_px(value, 12.0 * k),
                     );
+                    content_h += sec.pitch * k;
+                }
+                PopupEntry::BulletText(text, _) => {
+                    content_w = content_w
+                        .max(2.0 * POPUP_PAD_X * k + 16.0 * k + est_px(text, 12.0 * k));
                     content_h += sec.pitch * k;
                 }
             }
@@ -3812,7 +3879,8 @@ fn draw_popup_icon(
 /// scroll offset (text primitives honor the clip bounds) — hairline
 /// dividers between sections, semibold labels (with an optional inline
 /// colored run), wrapped plain lines, truncating bullets. Clip-relative
-/// coordinates (with_clip drafts at the clip origin).
+/// coordinates (with_clip drafted at the clip origin — under iced 0.14
+/// the sub-frame is translated explicitly below).
 fn draw_popup_body(frame: &mut canvas::Frame, g: &PopupGeom, sections: &[PopupSection], zoom: f32) {
     let k = zoom / 20.0;
     let wrap_cols = ((POPUP_MAX_W - 2.0 * POPUP_PAD_X) / (6.6 * k)) as usize;
@@ -3821,6 +3889,9 @@ fn draw_popup_body(frame: &mut canvas::Frame, g: &PopupGeom, sections: &[PopupSe
     frame.with_clip(
         Rectangle::new(Point::new(g.x, body_top), Size::new(g.w, body_clip_h)),
         |f| {
+            // iced 0.14's with_clip only clips — restore the 0.13 draft's
+            // clip-origin translation (the positions below are relative)
+            f.translate(Vector::new(g.x, body_top));
             let mut cy = 0.0;
             for sec in sections {
                 if sec.divider_before {
@@ -3947,6 +4018,35 @@ fn draw_popup_body(frame: &mut canvas::Frame, g: &PopupGeom, sections: &[PopupSe
                                 content: val_text,
                                 position: Point::new(text_x + key_w_px, cy + sec.pitch * k * 0.5),
                                 color: *value_color,
+                                size: (0.6 * zoom).into(),
+                                font: Font::DEFAULT,
+                                align_x: iced::advanced::text::Alignment::Left,
+                                align_y: iced::alignment::Vertical::Center,
+                                ..Default::default()
+                            });
+                            cy += sec.pitch * k;
+                        }
+                        PopupEntry::BulletText(text, color) => {
+                            f.fill_text(Text {
+                                content: "\u{2022}".to_string(),
+                                position: Point::new(
+                                    POPUP_PAD_X * k + 4.0 * k,
+                                    cy + sec.pitch * k * 0.5,
+                                ),
+                                color: *color,
+                                size: (0.6 * zoom).into(),
+                                font: Font::DEFAULT,
+                                align_x: iced::advanced::text::Alignment::Left,
+                                align_y: iced::alignment::Vertical::Center,
+                                ..Default::default()
+                            });
+                            let text_x = POPUP_PAD_X * k + 16.0 * k; // their pl-4
+                            let usable = g.w - 2.0 * POPUP_PAD_X * k - 16.0 * k;
+                            let (t, _) = truncate_to(text, usable, 6.6 * k);
+                            f.fill_text(Text {
+                                content: t,
+                                position: Point::new(text_x, cy + sec.pitch * k * 0.5),
+                                color: *color,
                                 size: (0.6 * zoom).into(),
                                 font: Font::DEFAULT,
                                 align_x: iced::advanced::text::Alignment::Left,
@@ -4085,6 +4185,7 @@ fn draw_field_popup(
 fn draw_table_popup(
     frame: &mut canvas::Frame,
     b: &TableBox,
+    tables: &[dbml_ui::dbml::boa_diag::BoaTable],
     view_zoom: f32,
     pan: Vector,
     bounds: Rectangle,
@@ -4093,12 +4194,19 @@ fn draw_table_popup(
     let zoom = 20.0;
     let k = zoom / 20.0;
     let wrap_cols = ((POPUP_MAX_W - 2.0 * POPUP_PAD_X) / (6.6 * k)) as usize;
+    let t = table_indexes(tables, &b.title);
     let mut sections: Vec<PopupSection> = Vec::new();
     if let Some(note) = &b.note {
         sections.push(note_section(note, wrap_cols, false));
     }
+    if let Some(t) = t {
+        sections.push(indexes_section(t, b.note.is_some()));
+    }
     if !b.custom.is_empty() {
-        sections.push(custom_props_section(&b.custom, b.note.is_some()));
+        sections.push(custom_props_section(
+            &b.custom,
+            b.note.is_some() || t.is_some(),
+        ));
     }
     let header_w = 12.0 * k + 6.0 * k + semibold_px(&b.title, 14.0 * k) + 2.0 * POPUP_PAD_X * k;
     let s = cell_size(view_zoom);
@@ -4229,6 +4337,9 @@ fn picker_glyph_hovered(
 /// draw is intentionally empty.
 pub struct DiagramOverlay<'a> {
     pub layout: &'a Layout,
+    /// Their engine's interpreted tables' indexes (latest boa reply):
+    /// the table hover card's "Indexes" bullets.
+    pub tables: &'a [dbml_ui::dbml::boa_diag::BoaTable],
     pub zoom: f32,
     pub pan: Vector,
     /// Cursor position over the canvas (local px), as `Diagram::hover`.
@@ -4259,6 +4370,7 @@ impl canvas::Program<crate::app::Message> for DiagramOverlay<'_> {
         if let Some(p) = self.hover {
             draw_active_popup(
                 self.layout,
+                self.tables,
                 self.zoom,
                 self.pan,
                 p,
@@ -4279,6 +4391,7 @@ impl canvas::Program<crate::app::Message> for DiagramOverlay<'_> {
 /// every table's text inside the base widget's frame.
 fn draw_active_popup(
     layout: &Layout,
+    tables: &[dbml_ui::dbml::boa_diag::BoaTable],
     zoom: f32,
     pan: Vector,
     p: Point,
@@ -4325,15 +4438,19 @@ fn draw_active_popup(
         return;
     }
     // dbdiagram's table popup: hovering a table's HEADER band pops a
-    // card with the title and its Custom Properties (live-verified:
-    // `users` + owner/sla_hours/pii). Tables without custom properties
-    // never pop.
+    // card with the title, its Indexes (their interpreted table.indexes
+    // — explicit blocks + the composite-pk synthesis) and Custom
+    // Properties. Tables with none of those never pop.
     if let Some(b) = hit_test(layout, zoom, pan, p) {
         let top_left = to_px(b.x, b.y, zoom, pan);
         let s = cell_size(zoom);
         let rowf = (p.y - top_left.y) / s.height;
-        if rowf < 1.0 && (!b.custom.is_empty() || b.note.is_some()) {
-            draw_table_popup(frame, b, zoom, pan, bounds);
+        if rowf < 1.0
+            && (!b.custom.is_empty()
+                || b.note.is_some()
+                || table_indexes(tables, &b.title).is_some())
+        {
+            draw_table_popup(frame, b, tables, zoom, pan, bounds);
             return;
         }
     }
@@ -4505,3 +4622,7 @@ Ref: b.a_id > a.id
         assert_eq!(titles(&seq), vec!["a", "b"]);
     }
 }
+
+
+
+
