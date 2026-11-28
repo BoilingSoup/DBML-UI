@@ -16,15 +16,22 @@ rust-version = "1.92"
 #   with text stamped; both drafts clamp now.
 # (iced_wgpu 0.13.5 already stamps the clip in fill_text — it only
 # needed the draft clamp.)
-# [patch.crates-io]
-# iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
-# iced_wgpu = { path = "vendor/iced_wgpu" }
+#
+# 0.14: both 0.13 holes are fixed upstream (tiny_skia 0.14 honors the
+# clip; the wgpu text bounds come from the frame clip), but the wgpu
+# GEOMETRY paste lost 9f9cdcc's flush ordering — a with_clip draft's
+# meshes render UNDER the parent's buffer-derived fills that follow
+# (the drag-covered tab's asterisk vanishing behind the strip). The
+# vendored iced_wgpu re-applies the paste flush; tiny_skia needs
+# nothing (its paste is a flat primitive list).
+[patch.crates-io]
+iced_wgpu = { path = "vendor/iced_wgpu" }
 
 [dependencies]
-# iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
 iced_tiny_skia = "0.14"
 serde_json = "1"
-boa_engine = "0.22"
+boa_engine = "0.20"
+boa_runtime = "0.20"
 # measured text widths for the diagram's icon clusters: shape through the
 # same stack iced renders with (version pinned to iced's own copy)
 cosmic-text = "0.19.0"
@@ -99,6 +106,5 @@ codegen-units = 16
 incremental = true
 
 [dev-dependencies]
-# iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
 iced_tiny_skia = "0.14"
 serde = { version = "1", features = ["derive"] }

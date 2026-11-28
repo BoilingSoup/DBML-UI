@@ -1,7 +1,6 @@
 //! dbml-ui — desktop DBML diagram editor built on iced.
 
-#![deny(unsafe_code)]
-// the whole editor is written in safe Rust
+#![forbid(unsafe_code)] // the whole editor is written in safe Rust
 // a GUI app, not a console one: Windows would otherwise open a terminal
 // alongside the window. Debug builds keep the console for stderr.
 #![cfg_attr(
@@ -54,6 +53,20 @@ fn main() -> Result<(), iced::Error> {
                 fn flush(&self) {}
             }
             let _ = log::set_logger(&StderrLog).map(|_| log::set_max_level(log::LevelFilter::Info));
+        }
+
+        // iced 0.14's font system builds from embedded fonts only (no
+        // system scan) and never sets a sans-serif family — so
+        // `Font::DEFAULT` (family SansSerif) resolves to fontdb's builtin
+        // default ("DejaVu Sans"), a family not in the embedded set, and
+        // the fallback lands wide. Pin the resolution to the embedded
+        // Fira Sans: every canvas-text width estimate (Row::est_width
+        // classes + the semibold/bullet factors) is calibrated against
+        // it, and the 0.13 rendering used it.
+        {
+            use iced::advanced::graphics::text;
+            let mut fs = text::font_system().write().unwrap_or_else(|e| e.into_inner());
+            fs.raw().db_mut().set_sans_serif_family("Fira Sans");
         }
 
         iced::application(

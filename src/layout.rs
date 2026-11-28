@@ -97,8 +97,12 @@ impl Row {
     /// Extra width (cells) of one left-cluster icon slot and of the
     /// "Enum" / "Not Null" pills' lead-in.
     /// One icon slot in the left cluster: a 10.5px glyph plus its 4px gap,
-    /// in cells (their WN.PADDING_X = 4 at the 20px 1:1 cell).
-    pub const ICON_CELL: f32 = (10.5 + 4.0) / 20.0;
+    /// in cells (their WN.PADDING_X = 4 at the 20px 1:1 cell). One CELL
+    /// is the cell WIDTH (zoom × 0.5 = 10px at the reference zoom), so
+    /// 14.5px = 1.45 cells — the /20 here divided by the cell HEIGHT,
+    /// halving the allocation; 0.13's narrower text masked the shortfall
+    /// until 0.14's wider stack pushed row icon clusters onto the type.
+    pub const ICON_CELL: f32 = (10.5 + 4.0) / 10.0;
     /// One text-pill badge: glyph run plus its padding/gap, in cells.
     pub const BADGE_CELL: f32 = 0.42; // one badge-font char in cells
     pub fn badge_cell(text: &str) -> f32 {
@@ -115,6 +119,13 @@ impl Row {
     /// narrower than the old 0.58/char estimate, which showed up as a
     /// dead gap before the row's first icon). Slightly generous: the
     /// canvas cannot measure text, so an undershoot would overlap glyphs.
+    ///
+    /// The 1.06 factor: iced 0.14's text stack (cosmic-text 0.19 shaping
+    /// + cryoglyph) renders Fira Sans ~3.5-5% wider than the 0.13 stack
+    /// these classes were calibrated against ("owner:" 35.0 vs 33.8,
+    /// "mission_id" 67.0 vs 63.6 at their row sizes) — without it the
+    /// row's icon cluster collides with the right-aligned type
+    /// (commander_id) and popup/note wraps tighten.
     pub fn est_width(text: &str) -> f32 {
         const NARROW: f32 = 0.30;
         const WIDE: f32 = 0.85;
@@ -135,7 +146,8 @@ impl Row {
                 c if c.is_alphanumeric() => 0.60,
                 _ => 0.50,
             })
-            .sum()
+            .sum::<f32>()
+            * 1.06
     }
 
     pub fn width(&self) -> i32 {

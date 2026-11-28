@@ -2,3 +2,4 @@
 *.swp
 *.dbml~
 node_modules/
+.zcode/

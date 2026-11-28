@@ -247,6 +247,10 @@ pub fn draw_note(
                 continue;
             }
             frame.with_clip(v, |f| {
+                // iced 0.14's with_clip only clips — restore the 0.13
+                // draft's clip-origin translation (the coordinates below
+                // are sliver-relative)
+                f.translate(Vector::new(v.x, v.y));
                 // the draft frame's origin is the sliver's: draw the
                 // note shifted back under it
                 draw_texts(f, Point::new(top_left.x - v.x, top_left.y - v.y));

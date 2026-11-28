@@ -16,7 +16,7 @@ use dbml_ui::dbml::ast::RecordValue;
 use iced::widget::{
     button, canvas, column, container, mouse_area, row, scrollable, space, stack, text,
 };
-use iced::{Color, Element, Fill, Font, Length, Point, Rectangle, Size};
+use iced::{Color, Element, Fill, Font, Length, Point, Rectangle, Size, Vector};
 
 /// Zoom at which one diagram cell maps 1:1 to a text line (~20px).
 pub const BASE_ZOOM: f32 = 20.0;
@@ -201,6 +201,7 @@ pub fn root(app: &App) -> Element<'_, Message> {
         .height(Fill),
         canvas(DiagramOverlay {
             layout: app.diagram(),
+            tables: &app.cur().their_indexes,
             zoom: app.cur().zoom,
             pan: app.cur().pan,
             // the popups draw in this stacked widget (see DiagramOverlay's
@@ -614,7 +615,9 @@ fn record_view_overlay(app: &App, rv: &RecordView) -> Element<'static, Message> 
     let w = (app.window_size.0 * 0.8).clamp(340.0, 896.0);
     let h = (app.window_size.1 * 0.8).clamp(240.0, 800.0);
     let body = match app.diagram().boxes.iter().find(|b| b.node == rv.node) {
-        Some(b) if b.records.is_some() => record_panel(b, &app.diagram().boxes, rv),
+        Some(b) if b.records.is_some() => {
+            record_panel(b, &app.diagram().boxes, rv, w, h)
+        }
         _ => container(
             text("No records for this table".to_string())
                 .size(13.0)
@@ -944,6 +947,8 @@ fn record_panel(
     b: &dbml_ui::layout::TableBox,
     boxes: &[dbml_ui::layout::TableBox],
     rv: &RecordView,
+    modal_w: f32,
+    modal_h: f32,
 ) -> Element<'static, Message> {
     let rec = b.records.as_ref().expect("records for the panel");
 
@@ -976,15 +981,18 @@ fn record_panel(
     // resolve every cell label first (their `_` value chain: the
     // record's value, else the column's `default`, else the ROW NUMBER
     // on an `[increment]` column, else (null)) so the column widths fit
-    // the widest rendered part
+    // the widest rendered part. Columns the records block skips read
+    // (null)/default — dbdiagram's null-filled grid.
     let mut labels: Vec<Vec<(String, bool)>> = Vec::new();
     for (ri, row_vals) in rec.rows.iter().enumerate() {
         let mut line = Vec::new();
-        for &p in &order {
-            let v = row_vals.get(p).unwrap_or(&RecordValue::Null);
+        for &(_, vp) in &order {
+            let v = vp.and_then(|vp| row_vals.get(vp)).unwrap_or(&RecordValue::Null);
             let (label, is_null) = match v {
                 RecordValue::Null => {
-                    let rowi = rec.columns.get(p).and_then(|&ci| b.rows.get(ci));
+                    let rowi = vp
+                        .and_then(|vp| rec.columns.get(vp))
+                        .and_then(|&ci| b.rows.get(ci));
                     let defl = rowi
                         .and_then(|r| r.default.as_ref())
                         .map(|d| d.trim_matches('\'').trim_matches('"').to_string());
@@ -1007,8 +1015,8 @@ fn record_panel(
     let widths: Vec<f32> = order
         .iter()
         .enumerate()
-        .map(|(pi, &p)| {
-            let rowi = rec.columns.get(p).and_then(|&ci| b.rows.get(ci));
+        .map(|(pi, &(ci, _))| {
+            let rowi = b.rows.get(ci);
             let name = rowi.map_or_else(|| "?".to_string(), |r| r.name.clone());
             let ty = rowi.map_or_else(String::new, |r| r.ty.clone());
             let mut parts: Vec<String> = vec![name];
@@ -1034,7 +1042,11 @@ fn record_panel(
                     as f32
                     * 7.2
                     + chips.len() as f32 * 4.0;
-                w = w.max(type_line_w + 16.0);
+                w = w.max(type_line_w + 24.0);
+            }
+            // the pk key glyph rides the name line
+            if rowi.is_some_and(|r| r.pk) {
+                w += 16.0;
             }
             w
         })
@@ -1064,11 +1076,8 @@ fn record_panel(
         .align_y(iced::alignment::Vertical::Center)
         .padding([12, 10]),
     );
-    for (pi, (&p, &w)) in order.iter().zip(&widths).enumerate() {
-        let Some(&ci) = rec.columns.get(p) else {
-            continue;
-        };
-        let rowi = b.rows.get(ci);
+    for (pi, ((ci, _), &w)) in order.iter().zip(&widths).enumerate() {
+        let rowi = b.rows.get(*ci);
         let name = rowi.map_or_else(|| "?".to_string(), |r| r.name.clone());
         let pk = rowi.is_some_and(|r| r.pk);
         let mut name_line = row![].spacing(4).align_y(iced::alignment::Vertical::Center);
@@ -1143,14 +1152,16 @@ fn record_panel(
             .width(Length::Fixed(36.0))
             .padding([8, 10]),
         );
-        for (pi, (&p, &w)) in order.iter().zip(&widths).enumerate() {
+        for (pi, ((_, vp), &w)) in order.iter().zip(&widths).enumerate() {
             let (label, is_null) = labels[ri][pi].clone();
-            let v = row_vals.get(p).unwrap_or(&RecordValue::Null);
+            let v = vp
+                .and_then(|vp| row_vals.get(vp))
+                .unwrap_or(&RecordValue::Null);
             line = line.push(record_cell(
                 boxes,
                 b,
                 rec,
-                p,
+                *vp,
                 v,
                 w,
                 label,
@@ -1187,13 +1198,48 @@ fn record_panel(
     // 8px radius; cells carry the inner dividers
     // (the Fill-width row dividers enclosed themselves into the column's
     // size hint — Shrink it back: they stretch to the laid-out width)
+    //
+    // the scrollbars overlay the viewport's right/bottom edges — the
+    // grid reserves 10px strips for them ONLY when they will actually
+    // show: each bar appears iff the grid overflows its viewport, and
+    // both conditions are computable here (the viewport is the modal
+    // minus its p-8 padding, the table title and the mb-4 gap; the grid
+    // height derives from the fixed cell metrics). The comparisons are
+    // biased eager (+1px): a near-boundary misjudgment reserves an empty
+    // strip instead of letting a bar overlap a row.
+    let avail_w = modal_w - 64.0; // the body container's p-8 (32 × 2)
+    let avail_h = modal_h - 56.0 - 21.0 - 16.0; // p-8 + the title + mb-4
+    let has_v = {
+        let header_h = 62.0; // px-3 + the name/type lines + their spacing
+        let rows_h = rec.rows.len() as f32 * 33.0 + rec.rows.len().saturating_sub(1) as f32;
+        header_h + 1.0 + rows_h + 10.0 + 1.0 > avail_h
+    };
+    let grid_w = 36.0
+        + widths.iter().sum::<f32>()
+        + widths.len().saturating_sub(1) as f32
+        + if has_v { 10.0 } else { 0.0 };
+    let has_h = grid_w + 1.0 > avail_w;
+    let scrollbar = || {
+        scrollable::Scrollbar::new().width(if has_h { 10.0 } else { 0.0 })
+    };
+    let v_scrollbar = || {
+        scrollable::Scrollbar::new().width(if has_v { 10.0 } else { 0.0 })
+    };
     let grid = container(
-        scrollable(grid.width(Length::Shrink).height(Length::Shrink)).direction(
-            scrollable::Direction::Both {
-                vertical: scrollable::Scrollbar::new(),
-                horizontal: scrollable::Scrollbar::new(),
-            },
-        ),
+        scrollable(
+            grid.width(Length::Shrink)
+                .height(Length::Shrink)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    bottom: if has_h { 10.0 } else { 0.0 },
+                    left: 0.0,
+                    right: if has_v { 10.0 } else { 0.0 },
+                }),
+        )
+        .direction(scrollable::Direction::Both {
+            vertical: v_scrollbar(),
+            horizontal: scrollbar(),
+        }),
     )
     .style(|_t| container::Style {
         border: iced::border::rounded(8).color(REC_DIVIDER).width(1.0),
@@ -1204,7 +1250,10 @@ fn record_panel(
     column![header, grid].spacing(16).height(Fill).into()
 }
 
-/// Pixel width of a grid column that must fit the widest of `parts`.
+/// Pixel width of a grid column that must fit the widest of `parts` —
+/// the parts render at mixed sizes, the widest being the column name
+/// in the 14px semibold header (~0.62em/char), plus the cell's px-3
+/// padding (12 + 12).
 fn cell_w(parts: &[&str]) -> f32 {
     let max = parts
         .iter()
@@ -1212,24 +1261,26 @@ fn cell_w(parts: &[&str]) -> f32 {
         .max()
         .unwrap_or(4)
         .clamp(6, 34);
-    max as f32 * 7.2 + 16.0
+    max as f32 * 8.7 + 24.0
 }
 
-/// Display order of the record's value columns: PK columns sorted first
-/// (the box's rows parallel the node's columns, so the row pk flag rides
-/// along), definition order within each group.
+/// Display order of the record grid's columns: ALL of the table's
+/// columns (dbdiagram's record view null-fills the ones the records
+/// block skips), pk columns sorted first, definition order within each
+/// group. Each entry is (table column index, record-value position) —
+/// the value position is None for columns the records block skips,
+/// whose cells render (null) / the column default / the increment row
+/// number.
 fn records_display_order(
     b: &dbml_ui::layout::TableBox,
     rec: &dbml_ui::model::NodeRecords,
-) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..rec.columns.len()).collect();
-    order.sort_by_key(|&p| {
-        let pk = rec
-            .columns
-            .get(p)
-            .and_then(|&ci| b.rows.get(ci))
-            .is_some_and(|r| r.pk);
-        (!pk, p)
+) -> Vec<(usize, Option<usize>)> {
+    let mut order: Vec<(usize, Option<usize>)> = (0..b.rows.len())
+        .map(|ci| (ci, rec.columns.iter().position(|&c| c == ci)))
+        .collect();
+    order.sort_by_key(|&(ci, _)| {
+        let pk = b.rows.get(ci).is_some_and(|r| r.pk);
+        (!pk, ci)
     });
     order
 }
@@ -1255,16 +1306,15 @@ fn record_cell(
     boxes: &[dbml_ui::layout::TableBox],
     b: &dbml_ui::layout::TableBox,
     rec: &dbml_ui::model::NodeRecords,
-    p: usize,
+    p: Option<usize>,
     v: &RecordValue,
     w: f32,
     label: String,
     is_null: bool,
     ink: Color,
 ) -> Element<'static, Message> {
-    let navigable = rec
-        .targets
-        .get(p)
+    let navigable = p
+        .and_then(|p| rec.targets.get(p))
         .copied()
         .flatten()
         .is_some_and(|_| !matches!(v, RecordValue::Null));
@@ -1301,10 +1351,15 @@ fn follow_message(
     boxes: &[dbml_ui::layout::TableBox],
     b: &dbml_ui::layout::TableBox,
     rec: &dbml_ui::model::NodeRecords,
-    p: usize,
+    p: Option<usize>,
     v: &RecordValue,
 ) -> Message {
-    let Some(&(tnode, tcol)) = rec.targets.get(p).copied().flatten().as_ref() else {
+    let Some(&(tnode, tcol)) = p
+        .and_then(|p| rec.targets.get(p))
+        .copied()
+        .flatten()
+        .as_ref()
+    else {
         return Message::OpenRecords(b.node);
     };
     let open = Message::OpenRecords(tnode);
@@ -1761,6 +1816,10 @@ pub fn paint_tab_strip<R: iced::advanced::graphics::geometry::Renderer>(
                         continue;
                     }
                     frame.with_clip(sliver, |f| {
+                        // iced 0.14's with_clip only clips — restore the
+                        // 0.13 draft's clip-origin translation (the
+                        // coordinates below are sliver-relative)
+                        f.translate(Vector::new(sliver.x, sliver.y));
                         // the draft frame is pre-translated to the clip
                         // origin: draw the tab shifted back under it
                         let local = Rectangle::new(
@@ -2556,6 +2615,11 @@ const ICON_EXPAND: (&str, &str) = ("M344 0L488 0c13.3 0 24 10.7 24 24l0 144c0 9.
 /// Font Awesome's file-export (a document with an outbound arrow) —
 /// reads as "export" at a glance; the Export trigger button uses it.
 const ICON_EXPORT: (&str, &str) = ("M0 64C0 28.7 28.7 0 64 0L224 0l0 128c0 17.7 14.3 32 32 32l128 0 0 128-168 0c-13.3 0-24 10.7-24 24s10.7 24 24 24l168 0 0 112c0 35.3-28.7 64-64 64L64 512c-35.3 0-64-28.7-64-64L0 64zM384 336l0-48 110.1 0-39-39c-9.4-9.4-9.4-24.6 0-33.9s24.6-9.4 33.9 0l80 80c9.4 9.4 9.4 24.6 0 33.9l-80 80c-9.4 9.4-24.6 9.4-33.9 0s-9.4-24.6 0-33.9l39-39L384 336zm0-208l-128 0L256 0 384 128z", "0 0 576 512");
+/// Font Awesome's magnifying-glass-plus/minus: the editor zoom buttons.
+/// They scale the DBML text + line numbers only, so the glass glyphs
+/// (search's icon family) read as "size", not "find".
+const ICON_ZOOM_OUT: (&str, &str) = ("M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM136 184c-13.3 0-24 10.7-24 24s10.7 24 24 24l144 0c13.3 0 24-10.7 24-24s-10.7-24-24-24l-144 0z", "0 0 512 512");
+const ICON_ZOOM_IN: (&str, &str) = ("M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM184 296c0 13.3 10.7 24 24 24s24-10.7 24-24l0-64 64 0c13.3 0 24-10.7 24-24s-10.7-24-24-24l-64 0 0-64c0-13.3-10.7-24-24-24s-24 10.7-24 24l0 64-64 0c-13.3 0-24 10.7-24 24s10.7 24 24 24l64 0 0 64z", "0 0 512 512");
 const MARK_CHECK: &str = "M438.6 105.4c12.5 12.5 12.5 32.8 0 45.3l-256 256c-12.5 12.5-32.8 12.5-45.3 0l-128-128c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0L160 338.7 393.4 105.4c12.5-12.5 32.8-12.5 45.3 0z";
 const ICON_COMPRESS: (&str, &str) = ("M439 7c9.4-9.4 24.6-9.4 33.9 0l32 32c9.4 9.4 9.4 24.6 0 33.9l-87 87 39 39c6.9 6.9 8.9 17.2 5.2 26.2s-12.5 14.8-22.2 14.8l-144 0c-13.3 0-24-10.7-24-24l0-144c0-9.7 5.8-18.5 14.8-22.2s19.3-1.7 26.2 5.2l39 39L439 7zM72 272l144 0c13.3 0 24 10.7 24 24l0 144c0 9.7-5.8 18.5-14.8 22.2s-19.3 1.7-26.2-5.2l-39-39L73 505c-9.4 9.4-24.6 9.4-33.9 0L7 473c-9.4-9.4-9.4-24.6 0-33.9l87-87L55 313c-6.9-6.9-8.9-17.2-5.2-26.2s12.5-14.8 22.2-14.8z", "0 0 512 512");
 
@@ -2781,6 +2845,17 @@ fn editor_toolbar(app: &App) -> Element<'static, Message> {
         fmt_switch,
         vim_switch,
         space::horizontal(),
+        // the editor zoom pair (out on the left, like a calculator's
+        // -/+): scales the DBML text + line numbers only — chrome, popups
+        // and the diagram keep their sizes
+        icon_btn(
+            ICON_ZOOM_OUT,
+            "Zoom Out",
+            Message::EditorZoomOut,
+            true,
+            false
+        ),
+        icon_btn(ICON_ZOOM_IN, "Zoom In", Message::EditorZoomIn, true, false),
         // F1 in button form: the editor over the whole pane row; the
         // expand/contract glyph + fill track the maximized state
         icon_btn(
@@ -4661,7 +4736,7 @@ mod diff_tests {
             {
                 let mut e = dbml_ui::dbml::boa_diag::Engine::new().expect("engine");
                 let ds = e.parse(&src);
-                app.cur_mut().diagnostics = ds.iter().map(|d| d.to_diagnostic()).collect();
+                app.cur_mut().diagnostics = ds.diags.iter().map(|d| d.to_diagnostic()).collect();
             }
             let diags = app.all_diagnostics();
             let fixes: Vec<_> = diags
@@ -4972,38 +5047,21 @@ fn diff_cell(
         .into()
 }
 
-/// The file-problem pill (bottom-left of the editor pane): one floating
-/// bar per liveness state, each with explicit buttons — no cmdline verbs
-/// needed to resolve a disk conflict, deletion, or move.
+/// The file-problem pill (bottom-left of the editor pane): a floating
+/// bar for the one liveness state that needs a decision (a move on
+/// disk), with explicit buttons — no cmdline verbs needed. A foreign
+/// content change reloads silently (disk wins) and a deletion just
+/// reads as unsaved changes, so neither asks.
 fn file_status_overlay(app: &App) -> Element<'_, Message> {
-    let (icon_color, message, actions): (iced::Color, String, Vec<(&'static str, Message)>) =
-        match &app.cur().liveness {
-            FileLiveness::Conflict { .. } => (
-                theme::WARN,
-                "changed on disk — the editor has unsaved edits".to_string(),
-                vec![
-                    ("Reload", Message::FileReload),
-                    ("Keep mine", Message::FileKeepMine),
-                ],
-            ),
-            FileLiveness::DeletedOnDisk { .. } => (
-                theme::ERR,
-                "is gone from disk".to_string(),
-                vec![
-                    ("Recreate", Message::FileRecreate),
-                    ("Save as\u{2026}", Message::SaveAsPrompt),
-                ],
-            ),
-            FileLiveness::MovedOnDisk { to } => (
-                theme::WARN,
-                format!("was moved — now at {}", to.display()),
-                vec![
-                    ("Follow", Message::FileFollow),
-                    ("Keep old path", Message::FileKeepMine),
-                ],
-            ),
-            FileLiveness::InSync => return space::horizontal().into(),
-        };
+    let FileLiveness::MovedOnDisk { to } = &app.cur().liveness else {
+        return space::horizontal().into();
+    };
+    let icon_color = theme::WARN;
+    let message = format!("was moved — now at {}", to.display());
+    let actions: Vec<(&'static str, Message)> = vec![
+        ("Follow", Message::FileFollow),
+        ("Keep old path", Message::FileKeepMine),
+    ];
     let name = app
         .cur()
         .file
@@ -5465,7 +5523,7 @@ Ref: posts.user_id > users.id
             .position(|&c| c == 1)
             .expect("user_id position");
         // value 1 exists in users' records row 0
-        let msg = follow_message(boxes, posts, rec, uid_pos, &RecordValue::Number("1".into()));
+        let msg = follow_message(boxes, posts, rec, Some(uid_pos), &RecordValue::Number("1".into()));
         let users = box_of(&app, "users").node;
         assert_eq!(msg, Message::RecordsFollow(users, 0));
         // no matching row: just open the table
@@ -5473,15 +5531,15 @@ Ref: posts.user_id > users.id
             boxes,
             posts,
             rec,
-            uid_pos,
+            Some(uid_pos),
             &RecordValue::Number("77".into()),
         );
         assert_eq!(msg, Message::OpenRecords(users));
         // nulls never navigate
-        let msg = follow_message(boxes, posts, rec, uid_pos, &RecordValue::Null);
+        let msg = follow_message(boxes, posts, rec, Some(uid_pos), &RecordValue::Null);
         assert_eq!(msg, Message::OpenRecords(users));
         // text and number spellings do not match each other (best effort)
-        let msg = follow_message(boxes, posts, rec, uid_pos, &RecordValue::Text("1".into()));
+        let msg = follow_message(boxes, posts, rec, Some(uid_pos), &RecordValue::Text("1".into()));
         assert_eq!(msg, Message::OpenRecords(users));
     }
 
@@ -5492,7 +5550,10 @@ Ref: posts.user_id > users.id
         let rec = posts.records.as_ref().unwrap();
         // posts: id (pk) then user_id — already pk-first; a reversed
         // header keeps pk first
-        assert_eq!(records_display_order(posts, rec), vec![0, 1]);
+        assert_eq!(
+            records_display_order(posts, rec),
+            vec![(0, Some(0)), (1, Some(1))]
+        );
         let src = r#"Table t {
   b integer
   a integer [pk]
@@ -5504,7 +5565,30 @@ Ref: posts.user_id > users.id
         let app = App::with_source(src.to_string());
         let t = box_of(&app, "t");
         let rec = t.records.as_ref().unwrap();
-        assert_eq!(records_display_order(t, rec), vec![1, 0], "a (pk) first");
+        assert_eq!(
+            records_display_order(t, rec),
+            vec![(1, Some(1)), (0, Some(0))],
+            "a (pk) first"
+        );
+        // columns the records block skips still appear, value-less
+        // (dbdiagram's record view null-fills every table column)
+        let src = r#"Table t {
+  a integer [pk]
+  b integer
+  c integer
+  records (a, c) {
+    1, 2
+  }
+}
+"#;
+        let app = App::with_source(src.to_string());
+        let t = box_of(&app, "t");
+        let rec = t.records.as_ref().unwrap();
+        assert_eq!(
+            records_display_order(t, rec),
+            vec![(0, Some(0)), (1, None), (2, Some(1))],
+            "every table column shows; b has no record values"
+        );
     }
 
     #[test]
