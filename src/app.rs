@@ -37,6 +37,11 @@ pub enum Message {
         v: f32,
         h: f32,
     },
+    /// Toolbar zoom buttons: scale the editor's DBML text, line numbers
+    /// and gutter — the toolbar, tabs, popups and the diagram keep their
+    /// own sizes.
+    EditorZoomIn,
+    EditorZoomOut,
     /// Left-press in the editor pane (local px).
     EditorPressed(Point),
     /// The pane seam was pressed (on the invisible resize strip); drag to
@@ -204,12 +209,8 @@ pub enum Message {
     EditorMenuGotoDefinition,
     /// The 1 Hz file poll fired (gated on any tab having a file).
     PollFiles,
-    /// Pill: discard the buffer and take the disk copy.
-    FileReload,
-    /// Pill: accept the foreign change, keep editing the local copy.
+    /// Pill: keep the old path after a move was detected on disk.
     FileKeepMine,
-    /// Pill: write the orphaned buffer back to its path.
-    FileRecreate,
     /// Pill: retarget the tab to the file's new location.
     FileFollow,
     /// Right-press on the diagram canvas (canvas-local px): a hit on a
@@ -405,16 +406,16 @@ pub struct Completion {
 /// Where a tab's file stands relative to disk (external-change handling).
 /// Transitions are driven by `App::poll_files` (a 1 Hz stat+hash probe);
 /// everything except `InSync` shows a floating action pill with explicit
-/// buttons — no cmdline verbs are required to resolve anything.
+/// buttons — no cmdline verbs are required to resolve anything. A
+/// foreign content change never lands here: disk always wins, the
+/// buffer reloads silently (cursor clamped onto the new text).
 #[derive(Debug, Clone, PartialEq)]
 pub enum FileLiveness {
     /// Buffer and disk agree.
     InSync,
-    /// Dirty buffer + a foreign change landed on disk; `theirs` holds the
-    /// disk text so Reload needs no second read.
-    Conflict { theirs: String },
     /// The path is gone (or unreadable / replaced); the buffer is an
-    /// orphaned copy until saved elsewhere or recreated.
+    /// orphaned copy — the tab reads dirty (asterisk, exit/close
+    /// prompts) until saved elsewhere or written back over the path.
     DeletedOnDisk { err: String },
     /// The file vanished but a same-content sibling was found: a rename.
     MovedOnDisk { to: std::path::PathBuf },
@@ -631,6 +632,10 @@ pub struct Tab {
     /// a worker thread per generation; parse_errors below = the native
     /// parse's own record, kept off the marks (the squiggles = theirs).
     pub diagnostics: Vec<dbml::validate::Diagnostic>,
+    /// Their engine's interpreted tables' indexes (latest reply) — the
+    /// table hover card's "Indexes" bullets. One generation late like
+    /// the diagnostics; the card shows whatever the newest reply has.
+    pub their_indexes: Vec<dbml::boa_diag::BoaTable>,
     /// The document generation this tab's diagnostics request carries —
     /// the stale replies drop against it.
     pub diag_gen: u64,
@@ -713,6 +718,7 @@ impl Tab {
             diagram: layout::layout(&model::build(&dbml::parser::parse("").doc)),
             parse_errors: Vec::new(),
             diagnostics: Vec::new(),
+            their_indexes: Vec::new(),
             diag_gen: 0,
             diag_done: None,
             highlights: Vec::new(),
@@ -798,9 +804,13 @@ impl Tab {
         dbml::boa_diag::request(self.diag_gen, self.source.clone());
     }
 
-    /// Unsaved changes: the buffer differs from the last save/open.
+    /// Unsaved changes: the buffer differs from the last save/open, or
+    /// the file vanished from disk — the buffer is then the only copy
+    /// left, and the tab reads dirty until it is saved elsewhere or
+    /// written back over the (now missing) path.
     pub fn is_modified(&self) -> bool {
         self.editor.text() != self.saved_text
+            || matches!(self.liveness, FileLiveness::DeletedOnDisk { .. })
     }
 
     /// Strip title: the file's base name, "Untitled" for a nameless
@@ -1010,6 +1020,11 @@ pub struct App {
     pub split: f32,
     /// Window size for split math.
     pub window_size: (f32, f32),
+    /// Editor text zoom (1.0 = the 14px default): scales the DBML code
+    /// text, line numbers and gutter, plus every caret/hit-test pixel
+    /// derived from them. Chrome (toolbar, tabs) and the popups keep
+    /// their fixed sizes; see `canvas::editor::char_width`.
+    pub editor_zoom: f32,
 }
 
 impl Default for App {
@@ -1078,6 +1093,7 @@ impl App {
             record_view: None,
             split: 0.4,
             window_size: (1400.0, 900.0),
+            editor_zoom: 1.0,
         }
     }
 
@@ -3628,6 +3644,7 @@ fn handle_message(app: &mut App, message: Message) -> iced::Task<Message> {
                 for t in &mut app.tabs {
                     if t.diag_gen == reply.generation {
                         t.diagnostics = reply.diagnostics();
+                        t.their_indexes = reply.tables;
                         t.diag_done = Some(reply.generation);
                         break;
                     }
@@ -3666,9 +3683,7 @@ fn handle_message(app: &mut App, message: Message) -> iced::Task<Message> {
         Message::ToggleDiagnosticsGroup(g) => app.toggle_diagnostics_group(g),
         Message::ApplyDiagnosticFix(i, f) => app.apply_diagnostic_fix(i, f),
         Message::PollFiles => app.poll_files(),
-        Message::FileReload => app.file_reload_from_disk(),
         Message::FileKeepMine => app.file_keep_mine(),
-        Message::FileRecreate => app.file_recreate(),
         Message::FileFollow => app.file_follow(),
         Message::ScrollbarDragStart {
             vertical,
@@ -3770,6 +3785,8 @@ fn handle_message(app: &mut App, message: Message) -> iced::Task<Message> {
                     (app.cur().editor_hscroll + h).clamp(0.0, app.max_hscroll());
             }
         }
+        Message::EditorZoomIn => app.editor_zoom_step(1.2),
+        Message::EditorZoomOut => app.editor_zoom_step(1.0 / 1.2),
         Message::DividerPressed => app.drag = Drag::Divider,
         Message::MouseMovedWindow(x, y) => {
             app.window_cursor = Some(Point::new(x, y));
@@ -4537,8 +4554,9 @@ impl App {
     pub fn fill_their_diags(&mut self) {
         let src = self.source().to_string();
         let mut e = dbml::boa_diag::Engine::new().expect("engine");
-        let diags = e.parse(&src);
-        self.cur_mut().diagnostics = diags.iter().map(|d| d.to_diagnostic()).collect();
+        let parsed = e.parse(&src);
+        self.cur_mut().diagnostics = parsed.diags.iter().map(|d| d.to_diagnostic()).collect();
+        self.cur_mut().their_indexes = parsed.tables;
     }
 
     /// Hash file bytes with the runtime-only std hasher (not persisted;
@@ -4579,26 +4597,19 @@ impl App {
                     if self.tabs[idx].disk_hash == Some(h) {
                         continue; // no change we care about
                     }
-                    let was = std::mem::replace(&mut self.tabs[idx].liveness, FileLiveness::InSync);
+                    self.tabs[idx].liveness = FileLiveness::InSync;
                     if h == Self::hash_text(&self.tabs[idx].editor.text()) || h == saved_hash {
                         // our own write (fmt-on-save / save) or a write of
                         // identical content: silently re-sync
                         self.tabs[idx].disk_hash = Some(h);
                         continue;
                     }
-                    let modified = self.tabs[idx].is_modified();
-                    if !modified {
-                        // pristine: auto-reload, no question asked
-                        self.reload_tab_from(idx, &text);
-                        self.tabs[idx].disk_hash = Some(h);
-                        if was == FileLiveness::InSync {}
-                    } else {
-                        self.tabs[idx].liveness = FileLiveness::Conflict { theirs: text };
-                        self.tabs[idx].disk_hash = Some(h);
-                        // silent: the conflict is the moment signal — the
-                        // liveness pill (reload / keep mine) renders until
-                        // resolved, so a toast adds nothing
-                    }
+                    // disk always wins: a foreign write is taken as
+                    // intentional, even over unsaved edits — the buffer
+                    // takes the disk text (cursor/scroll clamp onto it,
+                    // see reload_tab_from); no prompt, no pill
+                    self.reload_tab_from(idx, &text);
+                    self.tabs[idx].disk_hash = Some(h);
                 }
                 Err(e) => {
                     self.tabs[idx].disk_stat = None;
@@ -4671,39 +4682,67 @@ impl App {
         None
     }
 
-    /// Replace the buffer with disk text WITHOUT resetting cursor,
-    /// scroll, table positions (unlike open_file, which is a fresh open).
+    /// Replace the buffer with disk text and take the reading position
+    /// along: the cursor clamps onto the new text (a position that no
+    /// longer exists lands on its nearest live cell, never on the
+    /// EOL-marker row), a live selection drops (the band's anchor is
+    /// meaningless on foreign text — visual exits), and scroll
+    /// re-clamps to the new height. Table positions stay (unlike
+    /// open_file, which is a fresh open).
     fn reload_tab_from(&mut self, idx: usize, text: &str) {
-        let tab = &mut self.tabs[idx];
-        tab.editor.set_text(text);
-        tab.set_source(text);
-        tab.saved_text = text.to_string();
-    }
-
-    /// Pill action: discard the buffer and take the disk copy.
-    pub fn file_reload_from_disk(&mut self) {
-        let theirs = match &self.cur().liveness {
-            FileLiveness::Conflict { theirs } => theirs.clone(),
-            _ => return,
-        };
-        self.reload_tab_from(self.active, &theirs);
-        let h = Self::hash_text(&theirs);
-        self.cur_mut().disk_hash = Some(h);
-        self.cur_mut().liveness = FileLiveness::InSync;
+        let (row, col) = self.tabs[idx].editor.cursor();
+        let had_selection = self.tabs[idx].editor.buf.selection_anchor().is_some();
+        self.tabs[idx].editor.set_text(text);
+        self.tabs[idx].set_source(text);
+        self.tabs[idx].saved_text = text.to_string();
+        if had_selection {
+            self.tabs[idx].editor.buf.cancel_selection();
+            self.tabs[idx].editor.visual_linewise = false;
+            if self.tabs[idx].editor.mode == editor::Mode::Visual {
+                self.tabs[idx].editor.mode = editor::Mode::Normal;
+            }
+        }
+        self.tabs[idx].editor.jump(row, col);
+        // never land on the EOL-marker row (the phantom blank last row a
+        // double-newline file stores): fold onto the last content line at
+        // the clamped column. NOT `clamp_off_eol_marker` — its Insert arm
+        // ANCHORS the phantom line (a typing path), which would dirty the
+        // fresh reload with a line the file doesn't have.
+        let ebuf = &mut self.tabs[idx].editor.buf;
+        if let Some(marker) = ebuf.eol_marker_row() {
+            if ebuf.pos().row == marker {
+                let last = ebuf.last_content_row();
+                let c = ebuf.pos().col.min(ebuf.line_len(last));
+                ebuf.move_cursor(crate::editor::buffer::Move::Jump(last, c));
+            }
+        }
+        // scroll re-clamps: the doc may have shrunk under the view (the
+        // same math the scroll clamp uses, per-tab — a reload hits
+        // background tabs too)
+        let v_max = (self.tabs[idx].editor.buf.line_count() as f32 - self.page_lines()).max(0.0);
+        self.tabs[idx].editor_scroll = self.tabs[idx].editor_scroll.min(v_max);
+        let cw = crate::canvas::editor::char_width(self.editor_zoom);
+        let max_cols = self.tabs[idx]
+            .editor
+            .buf
+            .lines()
+            .iter()
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(0) as f32;
+        let h_max = (max_cols * cw
+            - (self.editor_pane_width()
+                - crate::canvas::editor::gutter(self.editor_zoom)
+                - crate::canvas::editor::H_RIGHT_MARGIN))
+            .max(0.0);
+        self.tabs[idx].editor_hscroll = self.tabs[idx].editor_hscroll.min(h_max);
     }
 
     /// Pill action: accept the foreign disk change as acknowledged and
     /// keep editing the local copy (it stays dirty; saving overwrites).
     pub fn file_keep_mine(&mut self) {
-        if matches!(self.cur().liveness, FileLiveness::Conflict { .. }) {
+        if matches!(self.cur().liveness, FileLiveness::MovedOnDisk { .. }) {
             self.cur_mut().liveness = FileLiveness::InSync;
-        }
-    }
-
-    /// Pill action: write the orphaned buffer back to its path.
-    pub fn file_recreate(&mut self) {
-        if let Err(e) = self.save_file(None) {
-            self.set_message_kind(ToastKind::Error, format!("could not recreate: {e}"));
         }
     }
 
@@ -5840,10 +5879,11 @@ impl App {
                 self.editor_mut().buf.pos(),
                 self.cur().editor_scroll,
                 self.cur().editor_hscroll,
+                self.editor_zoom,
             );
             self.editor_hover = Some(iced::Point::new(
-                caret.x + crate::canvas::editor::char_width() * 0.5,
-                caret.y + crate::canvas::editor::LINE_HEIGHT * 0.5,
+                caret.x + crate::canvas::editor::char_width(self.editor_zoom) * 0.5,
+                caret.y + crate::canvas::editor::line_height(self.editor_zoom) * 0.5,
             ));
             return;
         }
@@ -6427,13 +6467,21 @@ impl App {
         // last line at full scroll-down — the scrollbar band lives there,
         // and the last line never renders underneath it
         let reserved = if self.max_hscroll() > 0.0 {
-            crate::canvas::editor::LINE_HEIGHT
+            crate::canvas::editor::line_height(self.editor_zoom)
         } else {
             0.0
         };
         ((self.window_size.1 - crate::view::EDITOR_CHROME - reserved)
-            / crate::canvas::editor::LINE_HEIGHT)
+            / crate::canvas::editor::line_height(self.editor_zoom))
             .max(5.0)
+    }
+
+    /// One toolbar-zoom step on the DBML text (`>1` in, `<1` out), clamped
+    /// to [0.5, 3.0]. Row-based scroll keeps the same rows on screen, so
+    /// only the px hscroll needs a re-follow after the cell width changes.
+    fn editor_zoom_step(&mut self, step: f32) {
+        self.editor_zoom = (self.editor_zoom * step).clamp(0.5, 3.0);
+        self.follow_cursor_horizontal();
     }
 
     pub(crate) fn max_scroll(&self) -> f32 {
@@ -6454,9 +6502,9 @@ impl App {
             .max()
             .unwrap_or(0) as f32;
         let text_w = self.editor_pane_width()
-            - crate::canvas::editor::GUTTER
+            - crate::canvas::editor::gutter(self.editor_zoom)
             - crate::canvas::editor::H_RIGHT_MARGIN;
-        (max_cols * crate::canvas::editor::char_width() - text_w).max(0.0)
+        (max_cols * crate::canvas::editor::char_width(self.editor_zoom) - text_w).max(0.0)
     }
 
     /// Start/re-target a line-stepped animated scroll. `duration_ms` is the
@@ -6570,8 +6618,8 @@ impl App {
     /// lookahead, never past the line's end), scroll back left when the
     /// cursor moves before the view, and relax to 0 once the line fits.
     fn follow_cursor_horizontal(&mut self) {
-        let char_w = crate::canvas::editor::char_width();
-        let text_w = self.editor_pane_width() - crate::canvas::editor::GUTTER;
+        let char_w = crate::canvas::editor::char_width(self.editor_zoom);
+        let text_w = self.editor_pane_width() - crate::canvas::editor::gutter(self.editor_zoom);
         if text_w <= 4.0 * char_w {
             // degenerate pane: the lookahead math would misbehave, but the
             // buffer-wide clamp still applies (wheel scrolling shares this
@@ -6704,6 +6752,35 @@ fn vim(mut app: App) -> App {
         t.editor.mode = editor::Mode::Normal;
     }
     app
+}
+
+/// One test's private config + session paths: both overrides point into
+/// a throwaway dir (unique per call), cleared on drop — panic-safe, so a
+/// failing assert never leaks its paths into later tests on the same
+/// thread. No test touches the real config/session state, and the
+/// thread-local overrides need no cross-test lock.
+#[cfg(test)]
+struct TestPaths;
+
+#[cfg(test)]
+impl Drop for TestPaths {
+    fn drop(&mut self) {
+        crate::config::clear_config_path_override();
+        crate::session::clear_session_path_override();
+    }
+}
+
+#[cfg(test)]
+fn test_paths(name: &str) -> TestPaths {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("dbml-ui-test-{n}-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    crate::config::set_config_path_override(dir.join("config"));
+    crate::session::set_session_path_override(dir.join("session"));
+    TestPaths
 }
 
 #[cfg(test)]
@@ -8324,7 +8401,7 @@ Ref: posts.user_id > users.id
     fn record_view_is_modal_and_escape_closes_it() {
         // config writes (open/save flows persist recents) must serialize
         // with the other config-touching tests
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("record_view_is_modal_and_escape_closes_it");
         let mut app = recordsapp();
         let users = node_of(&app, "users");
         let _ = update(&mut app, Message::OpenRecords(users));
@@ -8393,7 +8470,7 @@ mod file_watch_tests {
     }
 
     #[test]
-    fn dirty_external_change_conflicts_and_resolves_by_buttons() {
+    fn dirty_external_change_reloads_and_disk_wins() {
         let dir = TempDir::new("conflict");
         let path = dir.path("a.dbml");
         std::fs::write(&path, "Table t {\n  id integer [pk]\n}\n").unwrap();
@@ -8401,6 +8478,7 @@ mod file_watch_tests {
         // local edit: the buffer is dirty
         app.editor_mut().buf.insert_str("  x integer\n");
         let mine = app.source().to_string();
+        assert!(app.cur().is_modified());
 
         std::fs::write(
             &path,
@@ -8408,27 +8486,56 @@ mod file_watch_tests {
         )
         .unwrap();
         let _ = update(&mut app, Message::PollFiles);
-        assert!(matches!(app.cur().liveness, FileLiveness::Conflict { .. }));
-        assert!(app.cur().is_modified());
-        assert_eq!(app.source(), mine, "the local copy is untouched");
-
-        // keep mine: acknowledge the disk state, keep editing
-        let _ = update(&mut app, Message::FileKeepMine);
-        assert!(matches!(app.cur().liveness, FileLiveness::InSync));
-        assert_eq!(app.source(), mine);
-
-        // disk changes again, then reload wins
-        std::fs::write(&path, "Table t {\n  id integer [pk]\n  v2 integer\n}\n").unwrap();
-        let _ = update(&mut app, Message::PollFiles);
-        assert!(matches!(app.cur().liveness, FileLiveness::Conflict { .. }));
-        let _ = update(&mut app, Message::FileReload);
+        // unsaved edits and all: the foreign write is taken as
+        // intentional — the buffer takes the disk text silently
         assert!(matches!(app.cur().liveness, FileLiveness::InSync));
         assert!(!app.cur().is_modified());
-        assert!(app.source().contains("v2 integer"));
+        assert!(app.source().contains("from_disk integer"), "reloaded");
+        assert_ne!(app.source(), mine, "the local copy is gone");
+        assert!(app.message.is_none(), "an auto-reload is silent");
     }
 
     #[test]
-    fn deleted_file_is_reported_and_recreatable() {
+    fn reload_clamps_the_cursor_onto_the_new_text() {
+        let dir = TempDir::new("clamp");
+        let path = dir.path("a.dbml");
+        let long = (0..20)
+            .map(|i| format!("Table t{i} {{ x integer }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, &long).unwrap();
+        let mut app = open_at(&path);
+        // the reading position rides along when it still exists
+        app.editor_mut().jump(2, 4);
+        std::fs::write(&path, "Table t {\n  id integer [pk]\n  name varchar\n}\n").unwrap();
+        let _ = update(&mut app, Message::PollFiles);
+        assert_eq!(app.editor().cursor(), (2, 4), "valid position preserved");
+
+        // a position past the new text lands on its nearest live cell
+        app.editor_mut().jump(10, 30);
+        std::fs::write(&path, "Table t {\n  id integer [pk]\n}\n").unwrap();
+        let _ = update(&mut app, Message::PollFiles);
+        assert_eq!(
+            app.editor().cursor(),
+            (2, 1),
+            "row folds to the last line, col to its length"
+        );
+
+        // and never onto the EOL-marker row (the phantom row a trailing
+        // newline stores): the old last row folds onto the last CONTENT
+        // line
+        app.editor_mut().jump(3, 0);
+        std::fs::write(&path, "Table t {\n  id integer [pk]\n}\n\n").unwrap();
+        let _ = update(&mut app, Message::PollFiles);
+        assert_eq!(
+            app.editor().cursor().0,
+            app.editor().buf.last_content_row(),
+            "off the marker row"
+        );
+    }
+
+    #[test]
+    fn deleted_file_reads_dirty_and_save_recreates() {
         let dir = TempDir::new("deleted");
         let path = dir.path("a.dbml");
         std::fs::write(&path, "Table t {\n  id integer [pk]\n}\n").unwrap();
@@ -8440,10 +8547,17 @@ mod file_watch_tests {
             FileLiveness::DeletedOnDisk { .. }
         ));
         assert!(app.source().contains("Table t"), "the buffer survives");
+        // the buffer is the only copy left: the tab reads dirty
+        assert!(app.cur().is_modified(), "asterisk + exit/close prompts");
+        assert!(app.any_dirty());
 
-        let _ = update(&mut app, Message::FileRecreate);
+        // saving writes the buffer back over the path: the orphan state
+        // resolves and the tab is clean again
+        let _paths = test_paths("deleted_file_reads_dirty_and_save_recreates");
+        app.save_file(None).unwrap();
         assert!(path.exists(), "recreated");
         assert!(matches!(app.cur().liveness, FileLiveness::InSync));
+        assert!(!app.cur().is_modified());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), app.source());
     }
 
@@ -8484,7 +8598,7 @@ mod file_watch_tests {
         // save_file writes the whole config (recent list) to DBML_UI_CONFIG
         // — serialize with the other config-touching tests or a parallel
         // save flips another test's file mid-assert
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("fmt_on_save_does_not_self_conflict");
         let dir = TempDir::new("selfwrite");
         let path = dir.path("a.dbml");
         // messy on purpose: the fmt-on-save formatter rewrites the buffer
@@ -8506,7 +8620,7 @@ mod file_watch_tests {
         // every UI path to open_file starts from the splash screen, so an
         // open REPLACES the blank/start tab — there is no unsaved-edit
         // guard to hit
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("opening_replaces_the_current_tab");
         let dir = TempDir::new("clobber");
         let b = dir.path("b.dbml");
         std::fs::write(&b, "Table b {\n  id integer [pk]\n}\n").unwrap();
@@ -8627,7 +8741,7 @@ mod file_tests {
         // save_file writes the whole config (recent list) to DBML_UI_CONFIG
         // — serialize with the other config-touching tests or a parallel
         // save flips another test's file mid-assert
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("file_round_trip_is_byte_identical");
         let dir = std::env::temp_dir().join(format!("dbml-ui-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.dbml");
@@ -8965,19 +9079,8 @@ mod completion_tests {
     }
 
     #[test]
-    #[allow(unsafe_code)]
     fn regular_mode_types_and_selects() {
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
-
-        // keep test writes out of the real config
-        //
-        // SAFETY: Should fit the safety criteria of `set_var`.
-        unsafe {
-            std::env::set_var(
-                "DBML_UI_CONFIG",
-                std::env::temp_dir().join("dbml-ui-cfg-regular-test"),
-            );
-        }
+        let _paths = test_paths("regular_mode_types_and_selects");
 
         let mut app = App {
             config: crate::config::Config {
@@ -9035,25 +9138,11 @@ mod completion_tests {
         );
         assert!(app.editor_mut().buf.selection_anchor().is_none());
 
-        // SAFETY: Should fit the safety criteria of `remove_var`.
-        unsafe {
-            std::env::remove_var("DBML_UI_CONFIG");
-        }
     }
 
     #[test]
-    #[allow(unsafe_code)]
     fn toggle_vim_switches_and_persists() {
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
-        let dir = std::env::temp_dir().join(format!("dbml-ui-tgl-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-
-        // keep test writes out of the real config
-        //
-        // SAFETY: Should fit the safety criteria of `set_var`.
-        unsafe {
-            std::env::set_var("DBML_UI_CONFIG", dir.join("config"));
-        }
+        let _paths = test_paths("toggle_vim_switches_and_persists");
 
         let mut app = super::vim(App::default());
         assert!(!app.regular_mode(), "vim by default");
@@ -9083,31 +9172,17 @@ mod completion_tests {
         );
         assert!(!app.should_quit, "ctrl+c never quits");
 
-        // SAFETY: Should fit the safety criteria of `remove_var`.
-        unsafe {
-            std::env::remove_var("DBML_UI_CONFIG");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    #[allow(unsafe_code)]
     fn the_import_toast_is_a_warning() {
         // the import succeeded but carries an obligation (Save As to keep
         // the DBML): the toast severity is WARNING, and the kind travels
         // with the message for the pill's accent
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("the_import_toast_is_a_warning");
         let dir = std::env::temp_dir().join(format!("dbml-ui-imp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-
-        // keep test writes out of the real config
-        //
-        // SAFETY: Should fit the safety criteria of `set_var`.
-        unsafe {
-            std::env::set_var("DBML_UI_CONFIG", dir.join("config"));
-            std::env::set_var("DBML_UI_SESSION", dir.join("session"));
-        }
 
         let dump = dir.join("schema.sql");
         std::fs::write(
@@ -9120,33 +9195,18 @@ mod completion_tests {
         app.open_file(dump.to_str().unwrap()).unwrap();
         assert_eq!(app.message_kind, crate::app::ToastKind::Warning);
 
-        // SAFETY: Should fit the safety criteria of `remove_var`.
-        unsafe {
-            std::env::remove_var("DBML_UI_CONFIG");
-            std::env::remove_var("DBML_UI_SESSION");
-        }
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    #[allow(unsafe_code)]
     fn sql_import_lands_in_an_untitled_buffer() {
         // the contract: a .sql import NEVER backs the buffer with the dump
         // file — ctrl-s must not overwrite the user's dump with DBML; Save
         // As chooses where the converted diagram lives
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("sql_import_lands_in_an_untitled_buffer");
         let dir = std::env::temp_dir().join(format!("dbml-ui-sql-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-
-        // keep test writes out of the real config
-        //
-        // SAFETY: Should fit the safety criteria of `set_var`.
-        unsafe {
-            std::env::set_var("DBML_UI_CONFIG", dir.join("config"));
-            std::env::set_var("DBML_UI_SESSION", dir.join("session"));
-        }
 
         let dump = dir.join("schema.sql");
         std::fs::write(
@@ -9168,28 +9228,15 @@ mod completion_tests {
         // the dump on disk is untouched
         assert_eq!(std::fs::read_to_string(&dump).unwrap(), before);
 
-        // SAFETY: Should fit the safety criteria of `remove_var`.
-        unsafe {
-            std::env::remove_var("DBML_UI_CONFIG");
-            std::env::remove_var("DBML_UI_SESSION");
-        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    #[allow(unsafe_code)]
     fn open_file_records_recent() {
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("open_file_records_recent");
         let dir = std::env::temp_dir().join(format!("dbml-ui-recent-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-
-        // keep test writes out of the real config
-        //
-        // SAFETY: Should fit the safety criteria of `set_var`.
-        unsafe {
-            std::env::set_var("DBML_UI_CONFIG", dir.join("config"));
-        }
 
         let path = dir.join("x.dbml");
         std::fs::write(&path, "Table t { id integer }").unwrap();
@@ -9209,26 +9256,12 @@ mod completion_tests {
         );
         assert_eq!(app.config.recent.len(), 1, "no duplicate entries");
 
-        // SAFETY: Should fit the safety criteria of `remove_var`.
-        unsafe {
-            std::env::remove_var("DBML_UI_CONFIG");
-        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    #[allow(unsafe_code)]
     fn format_now_cleans_the_buffer() {
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
-        let dir = std::env::temp_dir().join(format!("dbml-ui-fmt-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-
-        // keep test writes out of the real config
-        //
-        // SAFETY: Should fit the safety criteria of `set_var`.
-        unsafe {
-            std::env::set_var("DBML_UI_CONFIG", dir.join("config"));
-        }
+        let _paths = test_paths("format_now_cleans_the_buffer");
 
         let mut app = super::vim(App::default());
         let messy = "Table   users {\nid integer [pk,increment]\n}\n";
@@ -9251,11 +9284,6 @@ mod completion_tests {
         // second format is a no-op ("already formatted")
         let _ = update(&mut app, Message::FormatNow);
 
-        // SAFETY: Should fit the safety criteria of `remove_var`.
-        unsafe {
-            std::env::remove_var("DBML_UI_CONFIG");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -9341,12 +9369,9 @@ mod completion_tests {
     fn fmt_on_save_is_default_and_toggles() {
         // the config-path override: no process-env mutation (setenv
         // racing a concurrent getenv corrupted this test ~30% of full
-        // runs). The override is global, so the usual lock still
-        // serializes with the other config tests.
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
-        let dir = std::env::temp_dir().join("dbml-ui-fos-override");
-        let _ = std::fs::remove_dir_all(&dir);
-        crate::config::set_config_path_override(dir.join("config"));
+        // runs). The override is thread-local, so parallel tests holding
+        // one never see each other's path — no lock needed.
+        let _paths = test_paths("fmt_on_save_is_default_and_toggles");
         let mut app = App::default();
         assert!(app.config.fmt_on_save, "on by default");
         let _ = update(&mut app, Message::ToggleFmtOnSave);
@@ -9354,24 +9379,14 @@ mod completion_tests {
         assert!(!crate::config::Config::load().fmt_on_save, "persisted");
         let _ = update(&mut app, Message::ToggleFmtOnSave);
         assert!(app.config.fmt_on_save);
-        crate::config::clear_config_path_override();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    #[allow(unsafe_code)]
     fn saving_formats_the_file() {
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("saving_formats_the_file");
         let dir = std::env::temp_dir().join(format!("dbml-ui-fsv-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-
-        // keep test writes out of the real config
-        //
-        // SAFETY: Should fit the safety criteria of `set_var`.
-        unsafe {
-            std::env::set_var("DBML_UI_CONFIG", dir.join("config"));
-        }
 
         let mut app = App::default();
         let messy = "Table   users {\nid integer [pk,increment]\n}\n";
@@ -9391,11 +9406,6 @@ mod completion_tests {
         app.cur_mut().set_source(messy2);
         app.save_file(Some(path.to_str().unwrap())).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), messy2);
-
-        // SAFETY: Should fit the safety criteria of `remove_var`.
-        unsafe {
-            std::env::remove_var("DBML_UI_CONFIG");
-        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9417,30 +9427,17 @@ mod completion_tests {
     }
 
     #[test]
-    #[allow(unsafe_code)]
     fn open_file_opens_in_the_configured_mode() {
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("open_file_opens_in_the_configured_mode");
         let dir = std::env::temp_dir().join(format!("dbml-ui-mode-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mode-test.dbml");
         std::fs::write(&path, "Table users { id integer [pk] }\n").unwrap();
 
-        // keep test writes out of the real config
-        //
-        // SAFETY: Should fit the safety criteria of `set_var`.
-        unsafe {
-            std::env::set_var("DBML_UI_CONFIG", dir.join("config"));
-        }
-
         let mut app = App::blank_start();
         app.config.vim = true;
         app.open_file(path.to_str().unwrap()).unwrap();
         assert_eq!(app.editor().mode, editor::Mode::Normal);
-
-        // SAFETY: Should fit the safety criteria of `remove_var`.
-        unsafe {
-            std::env::remove_var("DBML_UI_CONFIG");
-        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9517,7 +9514,7 @@ mod completion_tests {
             window_size: (500.0, 900.0), // pane ~188px: ~15 chars of text
             ..App::default()
         });
-        let cw = crate::canvas::editor::char_width();
+        let cw = crate::canvas::editor::char_width(1.0);
         // cursor at the end of the longest SAMPLE_DBML line
         let (row, len) = app
             .editor()
@@ -9570,7 +9567,7 @@ mod completion_tests {
             window_size: (500.0, 900.0),
             ..App::default()
         };
-        let cw = crate::canvas::editor::char_width();
+        let cw = crate::canvas::editor::char_width(1.0);
         let text_w = app.editor_pane_width() - crate::canvas::editor::GUTTER;
         let (row, len) = app
             .editor()
@@ -9661,6 +9658,69 @@ mod completion_tests {
             scroll_before + 2.0,
             "v still scrolls"
         );
+    }
+
+    #[test]
+    fn zoom_buttons_scale_the_editor_grid_and_clamp() {
+        let mut app = vim(App::default());
+        let cw0 = crate::canvas::editor::char_width(1.0);
+        let lh0 = crate::canvas::editor::line_height(1.0);
+        // one step in: the grid scales by exactly the step factor
+        let _ = update(&mut app, Message::EditorZoomIn);
+        let z = app.editor_zoom;
+        assert!((z - 1.2).abs() < 1e-4, "one step in: {z}");
+        assert!(
+            (crate::canvas::editor::char_width(z) - cw0 * z).abs() < 1e-4,
+            "the char cell scales with the zoom"
+        );
+        assert!(
+            (crate::canvas::editor::line_height(z) - lh0 * z).abs() < 1e-4,
+            "the line box scales with the zoom"
+        );
+        assert!(
+            (crate::canvas::editor::gutter(z) - 56.0 * z).abs() < 1e-3,
+            "the gutter scales with the zoom"
+        );
+        // the symmetric step out undoes it
+        let _ = update(&mut app, Message::EditorZoomOut);
+        assert!((app.editor_zoom - 1.0).abs() < 1e-3, "out undoes in");
+        // clamped: 3.0 at the top, 0.5 at the bottom
+        for _ in 0..20 {
+            let _ = update(&mut app, Message::EditorZoomIn);
+        }
+        assert!((app.editor_zoom - 3.0).abs() < 1e-4, "clamped high");
+        for _ in 0..40 {
+            let _ = update(&mut app, Message::EditorZoomOut);
+        }
+        assert!((app.editor_zoom - 0.5).abs() < 1e-4, "clamped low");
+    }
+
+    #[test]
+    fn zoomed_hit_tests_resolve_to_the_zoomed_cells() {
+        // draw and hit-test share the zoomed grid: a pointer computed
+        // from a drawn cell (mid-cell offsets in the zoomed metrics)
+        // round-trips to that cell's (row, col)
+        let mut app = vim(App::default());
+        app.editor_zoom = 1.7;
+        let z = app.editor_zoom;
+        for (row, col) in [(0, 0), (2, 7), (5, 13)] {
+            let p = crate::canvas::editor::pos_to_px(
+                crate::editor::buffer::Pos { row, col },
+                0.0,
+                0.0,
+                z,
+            );
+            let hover = iced::Point::new(
+                p.x + crate::canvas::editor::char_width(z) * 0.5,
+                p.y + crate::canvas::editor::line_height(z) * 0.5,
+            );
+            let pos = crate::canvas::editor::px_to_pos(&app, hover);
+            assert_eq!(
+                (pos.row, pos.col),
+                (row, col),
+                "zoom {z}: hover {hover:?}"
+            );
+        }
     }
 
     #[test]
@@ -10478,6 +10538,7 @@ mod scroll_tests {
             crate::editor::buffer::Pos { row: last, col: 0 },
             app.cur().editor_scroll,
             0.0,
+1.0,
         )
         .y;
         let text_center = y + crate::canvas::editor::LINE_HEIGHT * 0.5;
@@ -10517,6 +10578,7 @@ mod scroll_tests {
             crate::editor::buffer::Pos { row: last, col: 0 },
             app.cur().editor_scroll,
             0.0,
+1.0,
         )
         .y;
         let lh = crate::canvas::editor::LINE_HEIGHT;
@@ -10939,9 +11001,9 @@ mod goto_definition_tests {
 
     /// Canvas-local px of a (row, col).
     fn local_px(pos: crate::editor::buffer::Pos) -> Point {
-        let p = crate::canvas::editor::pos_to_px(pos, 0.0, 0.0);
+        let p = crate::canvas::editor::pos_to_px(pos, 0.0, 0.0, 1.0);
         Point::new(
-            p.x + crate::canvas::editor::char_width() * 0.5,
+            p.x + crate::canvas::editor::char_width(1.0) * 0.5,
             p.y + crate::canvas::editor::LINE_HEIGHT * 0.5,
         )
     }
@@ -11054,7 +11116,7 @@ mod goto_definition_tests {
     /// copy tab with the regular copy-saved toast.
     #[test]
     fn save_as_replace_rebinds_created_opens_copy() {
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("save_as_replace_rebinds_created_opens_copy");
         let src = "Table t { x integer }\n";
         let other = std::env::temp_dir().join("dbml_ui_sa_rep_target.dbml");
         std::fs::write(&other, "Table b { y integer }\n").unwrap();
@@ -11111,7 +11173,7 @@ mod goto_definition_tests {
     /// F12 opens the Save As picker on any buffer (packed or not).
     #[test]
     fn f12_opens_the_save_as_picker() {
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("f12_opens_the_save_as_picker");
         // the START screen: F12 is inert (nothing to save) — the chain
         // flag stays down and no picker task runs
         let mut app = App::blank_start();
@@ -11193,7 +11255,7 @@ mod goto_definition_tests {
 
     #[test]
     fn ctrl_s_on_the_start_screen_is_inert() {
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("ctrl_s_on_the_start_screen_is_inert");
         // regular editing (vim off): the blank splash tab is unpacked,
         // so before the guard this chord chained the Save As picker
         let mut app = App::blank_start();
@@ -12530,7 +12592,7 @@ mod tab_tests {
 
     #[test]
     fn header_color_on_a_group_member_leaves_siblings_alone() {
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("header_color_on_a_group_member_leaves_siblings_alone");
         let src = "Table a { id integer }\nTable b { x integer }\nTable c { y integer }\n                   TableGroup g { a\n                   b }\n";
         let mut app = App::with_source(src.into());
         // color node 0 (table a, a group member): ONLY a is spliced — the
@@ -13132,7 +13194,7 @@ mod clipboard_menu_tests {
     // sits on the exact cell boundary, where the px_to_pos floor flips on
     // float rounding — a real pointer lands inside the cell)
     fn local_px(pos: Pos) -> Point {
-        let p = crate::canvas::editor::pos_to_px(pos, 0.0, 0.0);
+        let p = crate::canvas::editor::pos_to_px(pos, 0.0, 0.0, 1.0);
         Point::new(p.x + 2.0, p.y + 2.0)
     }
 
@@ -13546,7 +13608,7 @@ mod clipboard_menu_tests {
         assert!(!fresh.tabs[0].doc_open, "and it is a splash");
 
         // splashes + a diagram -> only the diagram comes back
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("splash_tabs_collapse_and_do_not_shadow_diagrams");
         let path = std::env::temp_dir().join("dbml_ui_splash_mix.dbml");
         std::fs::write(&path, "Table t { x integer }\n").unwrap();
         app.open_file(path.to_str().unwrap()).unwrap();
@@ -13573,7 +13635,7 @@ mod clipboard_menu_tests {
 
     #[test]
     fn restore_drops_tabs_whose_files_vanished() {
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("restore_drops_tabs_whose_files_vanished");
         let kept = std::env::temp_dir().join("dbml_ui_session_kept.dbml");
         let gone = std::env::temp_dir().join("dbml_ui_session_gone.dbml");
         std::fs::write(&kept, "Table keep { x integer }\n").unwrap();
@@ -13617,7 +13679,7 @@ mod clipboard_menu_tests {
     /// (first save).
     #[test]
     fn save_as_keeps_the_original_and_opens_the_copy_in_background() {
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("save_as_keeps_the_original_and_opens_the_copy_in_background");
         let orig = std::env::temp_dir().join("dbml_ui_sa_orig.dbml");
         let copy = std::env::temp_dir().join("dbml_ui_sa_copy.dbml");
         std::fs::write(&orig, "Table t { x integer }\n").unwrap();
@@ -13664,7 +13726,7 @@ mod clipboard_menu_tests {
     /// first save) instead of erroring; the pick then rebinds the tab.
     #[test]
     fn save_on_an_unpacked_buffer_chains_the_save_as_picker() {
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("save_on_an_unpacked_buffer_chains_the_save_as_picker");
         let mut app = App::with_source("Table t { x integer }\n".into());
         app.focus = crate::app::Focus::Editor;
         assert!(app.cur().file.is_none(), "fixture: an unpacked buffer");
@@ -13697,7 +13759,7 @@ mod clipboard_menu_tests {
     /// there is no "original" to preserve).
     #[test]
     fn save_as_on_an_untitled_tab_rebinds() {
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("save_as_on_an_untitled_tab_rebinds");
         let path = std::env::temp_dir().join("dbml_ui_sa_first.dbml");
         let _ = std::fs::remove_file(&path);
         let mut app = App::with_source("Table t { x integer }\n".into());
@@ -13723,7 +13785,7 @@ mod clipboard_menu_tests {
 
     #[test]
     fn closing_a_dirty_tab_asks_and_the_decisions_work() {
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("closing_a_dirty_tab_asks_and_the_decisions_work");
         let path = std::env::temp_dir().join("dbml_ui_tabclose_test.dbml");
         std::fs::write(&path, "Table t { x integer }\n").unwrap();
         let mut app = App::blank_start();
@@ -13758,7 +13820,7 @@ mod clipboard_menu_tests {
 
     #[test]
     fn save_and_close_writes_the_file_then_closes() {
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("save_and_close_writes_the_file_then_closes");
         let path = std::env::temp_dir().join("dbml_ui_tabsave_test.dbml");
         std::fs::write(&path, "Table t { x integer }\n").unwrap();
         let mut app = super::vim(App::blank_start());
@@ -13790,7 +13852,7 @@ mod clipboard_menu_tests {
     fn save_and_close_on_an_untitled_tab_just_closes() {
         // config writes (open/save flows persist recents) must serialize
         // with the other config-touching tests
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("save_and_close_on_an_untitled_tab_just_closes");
         let mut app = App::with_source("Table t { x integer }\n".into());
         app.focus = crate::app::Focus::Editor;
         let _ = update(
@@ -13807,21 +13869,10 @@ mod clipboard_menu_tests {
     }
 
     #[test]
-    #[allow(unsafe_code)]
     fn window_close_with_dirty_buffers_asks_and_cancel_keeps_alive() {
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("window_close_with_dirty_buffers_asks_and_cancel_keeps_alive");
         // the clean-exit branch writes the session record — redirect it
         // away from the real restore state
-        let dir = std::env::temp_dir().join(format!("dbml-ui-close-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // keep test writes out of the real config
-        //
-        // SAFETY: Should fit the safety criteria of `set_var`.
-        unsafe {
-            std::env::set_var("DBML_UI_SESSION", dir.join("session"));
-        }
 
         let path = std::env::temp_dir().join("dbml_ui_exit_test.dbml");
         std::fs::write(&path, "Table t { x integer }\n").unwrap();
@@ -13864,12 +13915,6 @@ mod clipboard_menu_tests {
             "the clean exit left the reopen record"
         );
 
-        // SAFETY: Should fit the safety criteria of `remove_var`.
-        unsafe {
-            std::env::remove_var("DBML_UI_SESSION");
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -13878,19 +13923,8 @@ mod clipboard_menu_tests {
     /// edits cannot resurrect. The session path redirects to a temp file
     /// so the real restore state is never touched by a test.
     #[test]
-    #[allow(unsafe_code)]
     fn discard_exit_leaves_a_clean_record() {
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
-        let dir = std::env::temp_dir().join(format!("dbml-ui-exit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // keep test writes out of the real config
-        //
-        // SAFETY: Should fit the safety criteria of `set_var`.
-        unsafe {
-            std::env::set_var("DBML_UI_SESSION", dir.join("session"));
-        }
+        let _paths = test_paths("discard_exit_leaves_a_clean_record");
 
         let path = std::env::temp_dir().join("dbml_ui_discard_test.dbml");
         std::fs::write(&path, "Table t { x integer }\n").unwrap();
@@ -13923,12 +13957,6 @@ mod clipboard_menu_tests {
         assert_eq!(s.tabs[0].file.as_deref(), Some(path.to_str().unwrap()));
         assert!(s.tabs[0].text.is_empty(), "no buffer text rides along");
 
-        // SAFETY: Should fit the safety criteria of `remove_var`.
-        unsafe {
-            std::env::remove_var("DBML_UI_SESSION");
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -14121,7 +14149,7 @@ mod clipboard_menu_tests {
     fn session_snapshot_and_restore_preserve_unsaved_edits() {
         // open_file records a recent (a config write) — serialize with the
         // other config-touching tests
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("session_snapshot_and_restore_preserve_unsaved_edits");
         // a FILE-backed tab with unsaved edits (the real restart scenario)
         let path = std::env::temp_dir().join("dbml_ui_session_test.dbml");
         std::fs::write(&path, "Table users {\n  id integer [pk]\n}\n").unwrap();
@@ -14793,7 +14821,7 @@ mod save_probe {
 
     #[test]
     fn probe_save_chain() {
-        let _g = crate::config::CONFIG_ENV_LOCK.lock();
+        let _paths = test_paths("probe_save_chain");
         let path = std::env::temp_dir().join("dbml_ui_save_probe.dbml");
         std::fs::write(&path, "Table t { x integer }\n").unwrap();
         let mut app = super::vim(App::blank_start());
@@ -14839,6 +14867,7 @@ mod vim_click_clamp_tests {
             },
             0.0,
             0.0,
+1.0,
         );
         let _ = update(&mut app, Message::EditorPressed(past_eol));
         let (_, col) = app.editor().buf.cursor();
@@ -14879,6 +14908,7 @@ mod vim_click_clamp_tests {
             },
             0.0,
             0.0,
+1.0,
         );
         // a live visual selection (v + l), then the click
         let _ = update(
@@ -14925,6 +14955,7 @@ mod vim_click_clamp_tests {
             },
             0.0,
             0.0,
+1.0,
         );
         let _ = update(&mut app, Message::EditorPressed(past_eol));
         let _ = update(&mut app, Message::MouseReleased);
