@@ -13,6 +13,9 @@ use std::time::Instant;
 
 /// iced's default monospace (Fira Mono) advances exactly 0.6 em.
 pub const CHAR_RATIO: f32 = 0.6;
+/// The editor grid at zoom 1.0: the code text's font size, its line box,
+/// and the line-number gutter's width. The toolbar's zoom buttons scale
+/// all three by one factor — see `char_width`/`line_height`/`gutter`.
 pub const FONT_SIZE: f32 = 14.0;
 pub const LINE_HEIGHT: f32 = 21.0;
 pub const GUTTER: f32 = 56.0;
@@ -25,16 +28,34 @@ pub const H_RIGHT_MARGIN: f32 = 16.0;
 /// thumb floats over the text; the margin above keeps line ends clear).
 pub const SCROLLBAR_W: f32 = 10.0;
 
-pub fn char_width() -> f32 {
-    FONT_SIZE * CHAR_RATIO
+/// One editor-grid metric at the app's zoom. The zoom scales ONLY the
+/// editor's own surfaces — the code text, the line numbers, the gutter
+/// and every caret/hit-test pixel derived from them; the toolbar, tabs,
+/// hover cards, diagnostics and the diagram stay at their fixed sizes.
+/// Popup code that measures text calls these with `1.0` (its text
+/// renders at the base sizes) but anchors to the caret with the zoomed
+/// values (the caret cell itself scales).
+pub fn char_width(zoom: f32) -> f32 {
+    FONT_SIZE * zoom * CHAR_RATIO
+}
+
+/// The line box height at the app's zoom.
+pub fn line_height(zoom: f32) -> f32 {
+    LINE_HEIGHT * zoom
+}
+
+/// The line-number gutter width at the app's zoom: the numbers are
+/// gutter text, so their column scales with the code text.
+pub fn gutter(zoom: f32) -> f32 {
+    GUTTER * zoom
 }
 
 /// Screen-space origin of a buffer position (local to the editor pane).
-pub fn pos_to_px(p: Pos, scroll: f32, hscroll: f32) -> Point {
+pub fn pos_to_px(p: Pos, scroll: f32, hscroll: f32, zoom: f32) -> Point {
     Point::new(
-        GUTTER + p.col as f32 * char_width() - hscroll,
+        gutter(zoom) + p.col as f32 * char_width(zoom) - hscroll,
         // pixel-snapped so glyphs, cursor and marks always share one grid
-        ((p.row as f32 - scroll) * LINE_HEIGHT).round(),
+        ((p.row as f32 - scroll) * line_height(zoom)).round(),
     )
 }
 
@@ -45,8 +66,9 @@ pub fn pos_to_px(p: Pos, scroll: f32, hscroll: f32) -> Point {
 /// reversed selection (cursor on the low side) keeps the caret at the
 /// band's left edge, and no selection at all puts it on the cursor cell.
 fn caret_x(app: &App, scroll: f32, hs: f32) -> f32 {
+    let z = app.editor_zoom;
     let cursor = app.editor().buf.pos();
-    let x = pos_to_px(cursor, scroll, hs).x;
+    let x = pos_to_px(cursor, scroll, hs, z).x;
     // the band convention follows the caret: vim visual's inclusive end
     // for the block cursor, the exclusive insertion boundary for the
     // thin caret — either way the caret sits at the band's right edge
@@ -60,7 +82,7 @@ fn caret_x(app: &App, scroll: f32, hs: f32) -> f32 {
         (Some(a), Some((_, end)))
             if cursor.row > a.row || (cursor.row == a.row && cursor.col > a.col) =>
         {
-            pos_to_px(end, scroll, hs).x
+            pos_to_px(end, scroll, hs, z).x
         }
         _ => x,
     }
@@ -68,20 +90,22 @@ fn caret_x(app: &App, scroll: f32, hs: f32) -> f32 {
 
 /// Buffer position under a local point (clamped into the text).
 pub fn px_to_pos(app: &App, p: Point) -> Pos {
+    let z = app.editor_zoom;
     let lines = app.editor().buf.lines();
     // floor AFTER adding the scroll: the bottom clamp leaves editor_scroll
     // fractional (line_count - fractional page_lines), and flooring the
     // click line and the scroll separately lost a line whenever the two
     // fractions summed past 1 — clicks landed one row above
-    let row = (((p.y / LINE_HEIGHT) + app.cur().editor_scroll).floor() as usize)
+    let row = (((p.y / line_height(z)) + app.cur().editor_scroll).floor() as usize)
         .min(lines.len().saturating_sub(1));
     let max_col = lines.get(row).map(|l| l.chars().count()).unwrap_or(0);
-    let col = if p.x <= GUTTER {
+    let col = if p.x <= gutter(z) {
         0
     } else {
         // floor: the char under the pointer, also used for hit-testing
         // (+ hscroll: the view may be scrolled sideways)
-        (((p.x - GUTTER + app.cur().editor_hscroll) / char_width()).floor() as usize).min(max_col)
+        (((p.x - gutter(z) + app.cur().editor_hscroll) / char_width(z)).floor() as usize)
+            .min(max_col)
     };
     Pos { row, col }
 }
@@ -101,14 +125,16 @@ fn selection_band_rects(
     scroll: f32,
     hs: f32,
     view_width: f32,
+    zoom: f32,
 ) -> Vec<Rectangle> {
-    let top = pos_to_px(start, scroll, hs);
-    let bottom = pos_to_px(end, scroll, hs);
+    let top = pos_to_px(start, scroll, hs, zoom);
+    let bottom = pos_to_px(end, scroll, hs, zoom);
     // FULL line height: a 0.9 factor left a 10% gap between the start
     // band and the full-row block (and between every V-linewise row) —
     // the bands must tile seamlessly. Adjacent, never overlapping, so
     // the translucent fill never double-blends at a seam.
-    let band_h = LINE_HEIGHT;
+    let band_h = line_height(zoom);
+    let gut = gutter(zoom);
     let mut rects = Vec::new();
     if top.y == bottom.y {
         // exactly the span's cells; a zero-width span (anchor == cursor on
@@ -125,14 +151,14 @@ fn selection_band_rects(
         let full_rows = end.row.saturating_sub(start.row + 1);
         if full_rows > 0 {
             rects.push(Rectangle::new(
-                Point::new(GUTTER, top.y + LINE_HEIGHT),
-                Size::new(view_width - GUTTER, full_rows as f32 * LINE_HEIGHT),
+                Point::new(gut, top.y + band_h),
+                Size::new(view_width - gut, full_rows as f32 * band_h),
             ));
         }
-        let tail = bottom.x - GUTTER;
+        let tail = bottom.x - gut;
         if tail > 0.0 {
             rects.push(Rectangle::new(
-                Point::new(GUTTER, bottom.y),
+                Point::new(gut, bottom.y),
                 Size::new(tail, band_h),
             ));
         }
@@ -270,12 +296,12 @@ fn invertible_char(ch: char) -> bool {
 /// One gutter line number at its row's vertical center. Shared by the main
 /// row loop and the gutter repaint that runs when the view is scrolled
 /// sideways (keeping the two verbatim in sync).
-fn gutter_number(frame: &mut canvas::Frame, row: usize, text_y: f32) {
+fn gutter_number(frame: &mut canvas::Frame, row: usize, text_y: f32, zoom: f32) {
     frame.fill_text(Text {
         content: format!("{:>4}", row + 1),
-        position: Point::new(GUTTER - 8.0, text_y),
+        position: Point::new(gutter(zoom) - 8.0 * zoom, text_y),
         color: theme::DIM,
-        size: (FONT_SIZE - 2.0).into(),
+        size: ((FONT_SIZE - 2.0) * zoom).into(),
         font: theme::mono(),
         align_x: iced::advanced::text::Alignment::Right,
         align_y: iced::alignment::Vertical::Center,
@@ -327,15 +353,17 @@ pub fn scrollbar_layout(
     app: &App,
     bounds: Rectangle,
 ) -> (Option<ScrollbarGeom>, Option<ScrollbarGeom>) {
+    let z = app.editor_zoom;
+    let cw = char_width(z);
     let lines = app.editor().buf.lines();
     let total_rows = lines.len() as f32;
     let max_cols = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as f32;
-    let h_max = (max_cols * char_width() - (bounds.width - GUTTER - H_RIGHT_MARGIN)).max(0.0);
+    let h_max = (max_cols * cw - (bounds.width - gutter(z) - H_RIGHT_MARGIN)).max(0.0);
     // mirror the app's page_lines: the horizontal scrollbar's reserved
     // line at the bottom shrinks the vertical page — the drag math and
     // the scroll clamp must agree or the thumb thrashes
-    let reserved = if h_max > 0.0 { LINE_HEIGHT } else { 0.0 };
-    let page_rows = ((bounds.height - reserved) / LINE_HEIGHT).max(1.0);
+    let reserved = if h_max > 0.0 { line_height(z) } else { 0.0 };
+    let page_rows = ((bounds.height - reserved) / line_height(z)).max(1.0);
     let v_max = (total_rows - page_rows).max(0.0);
     let scroll = app.cur().editor_scroll;
     let hs = app.cur().editor_hscroll;
@@ -367,7 +395,7 @@ pub fn scrollbar_layout(
     };
     let h = if h_max > 0.0 {
         let track = bounds.width - if v_max > 0.0 { SCROLLBAR_W } else { 0.0 };
-        let thumb_len = (track * (bounds.width - GUTTER) / (max_cols * char_width()))
+        let thumb_len = (track * (bounds.width - gutter(z)) / (max_cols * cw))
             .max(24.0)
             .min(track);
         let frac = (hs / h_max).clamp(0.0, 1.0);
@@ -430,10 +458,15 @@ impl canvas::Program<Message> for EditorView<'_> {
                 // view down, positive h the view right — so flip both
                 // device signs here (two-finger right pans the view right)
                 // both axes are PX under the EditorScrolled contract: the
-                // wheel's notch deltas convert here (one notch = one
-                // character cell horizontally, one line vertically)
+                // wheel's notch deltas convert here — one notch = one
+                // character cell horizontally (zoom-scaled, `h` maps
+                // onto the px hscroll), and a fixed row step vertically
+                // (`v` adds to the row-based editor_scroll, so the
+                // notch's row speed is the same whatever the font reads)
                 let (v, h) = match delta {
-                    mouse::ScrollDelta::Lines { x, y } => (-y * LINE_HEIGHT, -x * char_width()),
+                    mouse::ScrollDelta::Lines { x, y } => {
+                        (-y * LINE_HEIGHT, -x * char_width(self.app.editor_zoom))
+                    }
                     mouse::ScrollDelta::Pixels { x, y } => (-y, -x),
                 };
                 Some(canvas::Action::publish(Message::EditorScrolled { v, h }).and_capture())
@@ -537,7 +570,14 @@ impl canvas::Program<Message> for EditorView<'_> {
         let lines = app.editor().buf.lines();
         let scroll = app.cur().editor_scroll;
         let hs = app.cur().editor_hscroll;
-        let visible = (bounds.height / LINE_HEIGHT).ceil() as usize + 1;
+        // the zoomed grid: every site below shares these three so glyphs,
+        // bands, caret and marks always sit on ONE cell grid (the zoom
+        // scales only the editor's own surfaces)
+        let z = app.editor_zoom;
+        let lh = line_height(z);
+        let cw = char_width(z);
+        let gut = gutter(z);
+        let visible = (bounds.height / lh).ceil() as usize + 1;
         let first = scroll.floor() as usize;
         let sub = scroll - first as f32;
 
@@ -549,13 +589,13 @@ impl canvas::Program<Message> for EditorView<'_> {
                 let from = anchor.row.min(cursor.row);
                 let to = anchor.row.max(cursor.row);
                 for r in from..=to {
-                    let y = (r as f32 - scroll) * LINE_HEIGHT;
-                    if y > -LINE_HEIGHT && y < bounds.height {
+                    let y = (r as f32 - scroll) * lh;
+                    if y > -lh && y < bounds.height {
                         // full line height: 0.9 left a gap after every
                         // highlighted row
                         frame.fill_rectangle(
-                            Point::new(GUTTER, y),
-                            Size::new(bounds.width - GUTTER, LINE_HEIGHT),
+                            Point::new(gut, y),
+                            Size::new(bounds.width - gut, lh),
                             Color::from_rgba(0.3, 0.5, 0.9, 0.35),
                         );
                     }
@@ -575,7 +615,7 @@ impl canvas::Program<Message> for EditorView<'_> {
             // selection ending on the insert column never bands into the
             // empty space past it; `selection_band_rects` lays out the
             // per-row geometry
-            for r in selection_band_rects(start, end, scroll, hs, bounds.width) {
+            for r in selection_band_rects(start, end, scroll, hs, bounds.width, z) {
                 frame.fill_rectangle(
                     Point::new(r.x, r.y),
                     Size::new(r.width, r.height),
@@ -592,13 +632,13 @@ impl canvas::Program<Message> for EditorView<'_> {
         if app.editor().buf.has_search_pattern() {
             let ink = Color::from_rgba(0.95, 0.85, 0.30, 0.28);
             for (r, c0, c1) in app.editor().buf.search_hl_spans() {
-                let y = (r as f32 - scroll) * LINE_HEIGHT;
-                if y <= -LINE_HEIGHT || y >= bounds.height {
+                let y = (r as f32 - scroll) * lh;
+                if y <= -lh || y >= bounds.height {
                     continue;
                 }
-                let x0 = GUTTER + c0 as f32 * char_width() - hs;
-                let w = (c1 - c0) as f32 * char_width();
-                frame.fill_rectangle(Point::new(x0, y), Size::new(w, LINE_HEIGHT * 0.9), ink);
+                let x0 = gut + c0 as f32 * cw - hs;
+                let w = (c1 - c0) as f32 * cw;
+                frame.fill_rectangle(Point::new(x0, y), Size::new(w, lh * 0.9), ink);
             }
         }
 
@@ -634,7 +674,7 @@ impl canvas::Program<Message> for EditorView<'_> {
                     row: f.end.0,
                     col: f.end.1,
                 };
-                for band in selection_band_rects(start, end, scroll, hs, bounds.width) {
+                for band in selection_band_rects(start, end, scroll, hs, bounds.width, z) {
                     frame.fill_rectangle(band.position(), band.size(), color);
                 }
             }
@@ -658,9 +698,9 @@ impl canvas::Program<Message> for EditorView<'_> {
             line_starts.push(line_start);
             line_start += l.len() + 1;
         }
-        let mut y = -(sub * LINE_HEIGHT).round();
+        let mut y = -(sub * lh).round();
         for (i, line) in lines.iter().enumerate().skip(first).take(visible.max(1)) {
-            let text_y = y + LINE_HEIGHT * 0.5;
+            let text_y = y + lh * 0.5;
             if let Some(m) = marks.iter().find(|m| m.row == i) {
                 frame.fill(
                     &canvas::Path::circle(Point::new(10.0, text_y), 2.5),
@@ -668,7 +708,7 @@ impl canvas::Program<Message> for EditorView<'_> {
                 );
             }
             if Some(i) != marker_row {
-                gutter_number(&mut frame, i, text_y);
+                gutter_number(&mut frame, i, text_y, z);
             }
             if !line.is_empty() {
                 let ls = line_starts[i];
@@ -689,18 +729,15 @@ impl canvas::Program<Message> for EditorView<'_> {
                         // left of it are dropped here, because a fill drawn
                         // later cannot cover text (iced paints a widget's
                         // whole mesh pass before its text pass)
-                        let col_min = (hs / char_width()).ceil() as usize;
+                        let col_min = (hs / cw).ceil() as usize;
                         let skip = col_min.saturating_sub(col);
                         let content: String = content.chars().skip(skip).collect();
                         if !content.is_empty() {
                             frame.fill_text(Text {
                                 content,
-                                position: Point::new(
-                                    GUTTER + (col + skip) as f32 * char_width() - hs,
-                                    text_y,
-                                ),
+                                position: Point::new(gut + (col + skip) as f32 * cw - hs, text_y),
                                 color: token_color(t.kind),
-                                size: FONT_SIZE.into(),
+                                size: (FONT_SIZE * z).into(),
                                 font: theme::mono(),
                                 align_x: iced::advanced::text::Alignment::Left,
                                 align_y: iced::alignment::Vertical::Center,
@@ -710,7 +747,7 @@ impl canvas::Program<Message> for EditorView<'_> {
                     }
                 }
             }
-            y += LINE_HEIGHT;
+            y += lh;
         }
 
         // fake cursor, styled by mode. Deliberately NOT hidden while a
@@ -720,8 +757,8 @@ impl canvas::Program<Message> for EditorView<'_> {
         // scrolls look like an instant jump. (The blink restarts on every
         // cursor move anyway, so a gliding block stays solid for free.)
         let cursor = app.editor().buf.pos();
-        let p = pos_to_px(cursor, scroll, hs);
-        if p.y > -LINE_HEIGHT && p.y < bounds.height + LINE_HEIGHT {
+        let p = pos_to_px(cursor, scroll, hs, z);
+        if p.y > -lh && p.y < bounds.height + lh {
             if is_block_cursor(app) {
                 // Neovim-style block: an OPAQUE cell in the caret color
                 // with the glyph under it redrawn on top in the pane
@@ -736,13 +773,9 @@ impl canvas::Program<Message> for EditorView<'_> {
                     block_cursor_blinking(app),
                     Instant::now(),
                 ) {
-                    frame.fill_rectangle(
-                        p,
-                        Size::new(char_width(), LINE_HEIGHT * 0.9),
-                        theme::TEXT,
-                    );
+                    frame.fill_rectangle(p, Size::new(cw, lh * 0.9), theme::TEXT);
                     if let Some(ch) = inverted_glyph(app, cursor) {
-                        if p.x >= GUTTER {
+                        if p.x >= gut {
                             // exactly the text pass's cell geometry, so the
                             // inverted glyph sits pixel-perfect on the
                             // original; skipped when hscroll pushed the cell
@@ -750,9 +783,9 @@ impl canvas::Program<Message> for EditorView<'_> {
                             // block — the glyph must not float there alone)
                             frame.fill_text(Text {
                                 content: ch.to_string(),
-                                position: Point::new(p.x, p.y + LINE_HEIGHT * 0.5),
+                                position: Point::new(p.x, p.y + lh * 0.5),
                                 color: theme::PANEL,
-                                size: FONT_SIZE.into(),
+                                size: (FONT_SIZE * z).into(),
                                 font: theme::mono(),
                                 align_x: iced::advanced::text::Alignment::Left,
                                 align_y: iced::alignment::Vertical::Center,
@@ -777,7 +810,7 @@ impl canvas::Program<Message> for EditorView<'_> {
                 ) {
                     frame.fill_rectangle(
                         Point::new(caret_x(app, scroll, hs), p.y),
-                        Size::new(2.0, LINE_HEIGHT * 0.9),
+                        Size::new(2.0, lh * 0.9),
                         theme::TEXT,
                     );
                 }
@@ -786,13 +819,13 @@ impl canvas::Program<Message> for EditorView<'_> {
 
         // squiggly underlines under error tokens
         for m in &marks {
-            let top_y = (m.row as f32 - scroll) * LINE_HEIGHT;
-            if top_y < -LINE_HEIGHT || top_y > bounds.height {
+            let top_y = (m.row as f32 - scroll) * lh;
+            if top_y < -lh || top_y > bounds.height {
                 continue;
             }
-            let y = top_y + LINE_HEIGHT * 0.85;
-            let x0 = GUTTER + m.start as f32 * char_width() - hs;
-            let x1 = (GUTTER + m.end as f32 * char_width() - hs).max(x0 + 3.0);
+            let y = top_y + lh * 0.85;
+            let x0 = gut + m.start as f32 * cw - hs;
+            let x1 = (gut + m.end as f32 * cw - hs).max(x0 + 3.0);
             let path = canvas::Path::new(|b| {
                 b.move_to(Point::new(x0, y + 1.5));
                 let mut x = x0 + 2.5;
@@ -822,20 +855,20 @@ impl canvas::Program<Message> for EditorView<'_> {
         if hs > 0.0 {
             frame.fill_rectangle(
                 Point::ORIGIN,
-                Size::new(GUTTER, bounds.height),
+                Size::new(gut, bounds.height),
                 theme::PANEL,
             );
-            let mut gy = -(sub * LINE_HEIGHT).round();
+            let mut gy = -(sub * lh).round();
             for (i, _) in lines.iter().enumerate().skip(first).take(visible.max(1)) {
-                let text_y = gy + LINE_HEIGHT * 0.5;
+                let text_y = gy + lh * 0.5;
                 if let Some(m) = marks.iter().find(|m| m.row == i) {
                     frame.fill(
                         &canvas::Path::circle(Point::new(10.0, text_y), 2.5),
                         if m.warn { theme::WARN } else { theme::ERR },
                     );
                 }
-                gutter_number(&mut frame, i, text_y);
-                gy += LINE_HEIGHT;
+                gutter_number(&mut frame, i, text_y, z);
+                gy += lh;
             }
         }
 
@@ -1112,7 +1145,7 @@ pub fn error_marks(app: &App) -> Vec<Mark> {
 /// its row onto the last line, so without this check the empty space
 /// under the buffer would resolve onto that line's words and marks.
 fn hover_on_text(app: &App, p: Point) -> bool {
-    let row = (p.y / LINE_HEIGHT + app.cur().editor_scroll).floor();
+    let row = (p.y / line_height(app.editor_zoom) + app.cur().editor_scroll).floor();
     row >= 0.0 && row < app.editor().buf.lines().len() as f32
 }
 
@@ -1345,10 +1378,11 @@ fn place_rect(hover: Point, w: f32, h: f32, bounds: Rectangle, bottom_reserve: f
 
 /// Doc tooltip geometry: same placement rules as the error tooltip.
 fn doc_rect(hover: Point, doc: &DocHover, bounds: Rectangle, bottom_reserve: f32) -> Rectangle {
-    // the REAL mono advance the doc text renders with (the editor grid
-    // width) — the old 13px*0.6 estimate ran ~7% narrow, so the widest
-    // rows' pills drifted into the card's right edge
-    let text_w = char_width();
+    // the REAL mono advance the doc text renders with (the base grid —
+    // popup text does not zoom, see `char_width`) — the old 13px*0.6
+    // estimate ran ~7% narrow, so the widest rows' pills drifted into the
+    // card's right edge
+    let text_w = char_width(1.0);
     let widest = doc
         .rows
         .iter()
@@ -1428,29 +1462,33 @@ fn popup_layout(app: &App, bounds: Rectangle) -> Option<(Rectangle, usize, usize
     let c = app.completion.as_ref()?;
     let visible = c.items.len().min(COMPLETION_ROWS);
     // nvim-cmp shape: label left, kind name right-aligned in its own column
+    // (the popup's text renders at the base sizes — it does not zoom)
     let label_w = c
         .items
         .iter()
         .map(|i| i.label.chars().count())
         .max()
         .unwrap_or(8) as f32
-        * char_width();
+        * char_width(1.0);
     let kind_w = c
         .items
         .iter()
         .map(|i| item_kind_label(i.kind).chars().count())
         .max()
         .unwrap_or(0) as f32
-        * char_width();
+        * char_width(1.0);
     let width = label_w + kind_w + 26.0;
     let height = visible as f32 * ROW_H + 6.0;
+    // anchored to the caret cell, which scales with the zoom
+    let z = app.editor_zoom;
     let caret = pos_to_px(
         app.editor().buf.pos(),
         app.cur().editor_scroll,
         app.cur().editor_hscroll,
+        z,
     );
-    let mut x = caret.x + char_width() + 2.0;
-    let mut y = caret.y + LINE_HEIGHT + 2.0;
+    let mut x = caret.x + char_width(z) + 2.0;
+    let mut y = caret.y + line_height(z) + 2.0;
     if y + height > bounds.y + bounds.height - 2.0 {
         y = caret.y - height - 2.0;
     }
@@ -1678,13 +1716,13 @@ mod doc_tests {
         let x_caret = caret_x(&app, 0.0, 0.0);
         assert_eq!(
             x_caret,
-            pos_to_px(cursor, 0.0, 0.0).x,
+            pos_to_px(cursor, 0.0, 0.0, 1.0).x,
             "the caret rides the cursor cell (the insertion boundary)"
         );
         // the band's right edge meets the caret: cols 3..5 exclusive
         let (_, end) = app.editor().buf.selection_draw_range_exclusive().unwrap();
         assert_eq!(end.col, 5);
-        assert_eq!(pos_to_px(end, 0.0, 0.0).x, x_caret);
+        assert_eq!(pos_to_px(end, 0.0, 0.0, 1.0).x, x_caret);
         // a reversed selection (cursor on the LOW side of the anchor):
         // the caret rides the band's left edge
         app.editor_mut()
@@ -1693,7 +1731,7 @@ mod doc_tests {
         let cursor = app.editor().buf.pos();
         assert_eq!(
             caret_x(&app, 0.0, 0.0),
-            pos_to_px(cursor, 0.0, 0.0).x,
+            pos_to_px(cursor, 0.0, 0.0, 1.0).x,
             "the low-side caret rides the band's left edge"
         );
         // at the insert column the band clamps to the line's text: no
@@ -1705,7 +1743,7 @@ mod doc_tests {
         let cursor = app.editor().buf.pos();
         assert_eq!(
             caret_x(&app, 0.0, 0.0),
-            pos_to_px(cursor, 0.0, 0.0).x,
+            pos_to_px(cursor, 0.0, 0.0, 1.0).x,
             "the insert column's caret is already at the band's edge"
         );
     }
@@ -1722,6 +1760,7 @@ mod doc_tests {
             0.0,
             0.0,
             800.0,
+1.0,
         );
         // start band + full-row block + tail
         assert_eq!(rects.len(), 3);
@@ -1748,6 +1787,7 @@ mod doc_tests {
             crate::editor::buffer::Pos { row, col },
             app.cur().editor_scroll,
             app.cur().editor_hscroll,
+            1.0,
         );
         let doc = doc_hover_at(&app, p + Vector::new(3.0, 10.0)).expect("doc");
         assert_eq!(doc.title, "Table posts");
@@ -1765,6 +1805,7 @@ mod doc_tests {
             crate::editor::buffer::Pos { row: 19, col },
             app.cur().editor_scroll,
             app.cur().editor_hscroll,
+            1.0,
         );
         let doc = doc_hover_at(&app, p + Vector::new(3.0, 10.0)).expect("alias doc");
         assert_eq!(doc.title, "Table users");
@@ -1788,6 +1829,7 @@ mod doc_tests {
                 crate::editor::buffer::Pos { row, col },
                 app.cur().editor_scroll,
                 app.cur().editor_hscroll,
+            1.0,
             );
             let doc = doc_hover_at(&app, p + Vector::new(3.0, 10.0)).expect("column doc");
             assert_eq!(doc.title, "users.id");
@@ -1800,6 +1842,7 @@ mod doc_tests {
             crate::editor::buffer::Pos { row, col },
             app.cur().editor_scroll,
             app.cur().editor_hscroll,
+            1.0,
         );
         let doc = doc_hover_at(&app, p + Vector::new(3.0, 10.0)).expect("column doc");
         assert_eq!(doc.title, "posts.user_id");
@@ -1825,6 +1868,7 @@ mod doc_tests {
             crate::editor::buffer::Pos { row, col },
             app.cur().editor_scroll,
             app.cur().editor_hscroll,
+            1.0,
         );
         let doc = doc_hover_at(&app, p + Vector::new(3.0, 10.0)).expect("alias doc");
         assert_eq!(doc.title, "Table users");
@@ -1844,6 +1888,7 @@ mod doc_tests {
             crate::editor::buffer::Pos { row, col },
             app.cur().editor_scroll,
             app.cur().editor_hscroll,
+            1.0,
         );
         let doc = doc_hover_at(&app, p + Vector::new(3.0, 10.0)).expect("alias doc in a Ref");
         assert_eq!(doc.title, "Table users");
@@ -1863,6 +1908,7 @@ mod doc_tests {
             crate::editor::buffer::Pos { row: 4, col },
             app.cur().editor_scroll,
             app.cur().editor_hscroll,
+            1.0,
         );
         let doc = doc_hover_at(&app, p + Vector::new(3.0, 10.0)).expect("doc");
         assert_eq!(doc.title, "Table X");
@@ -1882,6 +1928,7 @@ mod doc_tests {
             crate::editor::buffer::Pos { row: 33, col },
             app.cur().editor_scroll,
             app.cur().editor_hscroll,
+            1.0,
         );
         let doc = doc_hover_at(&app, p + Vector::new(3.0, 10.0)).expect("enum doc");
         assert_eq!(doc.title, "Enum post_status");
@@ -1905,6 +1952,7 @@ mod doc_tests {
             crate::editor::buffer::Pos { row: 6, col },
             app.cur().editor_scroll,
             app.cur().editor_hscroll,
+            1.0,
         );
         assert!(doc_hover_at(&app, p + Vector::new(3.0, 10.0)).is_none());
         // hovering whitespace: no word at all
@@ -1912,6 +1960,7 @@ mod doc_tests {
             crate::editor::buffer::Pos { row: 6, col: 0 },
             app.cur().editor_scroll,
             app.cur().editor_hscroll,
+            1.0,
         );
         assert!(word_at(&app, p + Vector::new(1.0, 10.0)).is_none());
     }
@@ -1941,8 +1990,9 @@ mod error_tests {
     fn fill_their_diags(app: &mut App) {
         let src = app.source();
         let mut e = dbml_ui::dbml::boa_diag::Engine::new().expect("engine");
-        let diags = e.parse(&src);
-        app.cur_mut().diagnostics = diags.iter().map(|d| d.to_diagnostic()).collect();
+        let parsed = e.parse(&src);
+        app.cur_mut().diagnostics = parsed.diags.iter().map(|d| d.to_diagnostic()).collect();
+        app.cur_mut().their_indexes = parsed.tables;
     }
 
     #[test]
@@ -2095,6 +2145,7 @@ mod error_tests {
             },
             app.cur().editor_scroll,
             app.cur().editor_hscroll,
+            1.0,
         );
         let hit = mark_hover_at(&app, &marks, p);
         assert_eq!(
@@ -2117,6 +2168,7 @@ mod error_tests {
             },
             app.cur().editor_scroll,
             app.cur().editor_hscroll,
+            1.0,
         );
         let hit = mark_hover_at(&app, &marks, p);
         assert!(hit.is_some(), "hover at {p:?} hits none of {marks:?}");
@@ -2142,6 +2194,7 @@ mod error_tests {
             crate::editor::buffer::Pos { row: other, col: 0 },
             app.cur().editor_scroll,
             app.cur().editor_hscroll,
+            1.0,
         );
         let pos = px_to_pos(&app, p);
         assert!(mark_hover_at(&app, &marks, p).is_none(), "{pos:?}");
@@ -2175,6 +2228,7 @@ mod error_tests {
             },
             app.cur().editor_scroll,
             app.cur().editor_hscroll,
+            1.0,
         );
         assert!(mark_hover_at(&app, &marks, on_mark).is_some());
         // a point BELOW the buffer clamps onto the last line too
@@ -2188,6 +2242,7 @@ mod error_tests {
             },
             app.cur().editor_scroll,
             app.cur().editor_hscroll,
+            1.0,
         );
         assert!(mark_hover_at(&app, &marks, below).is_none());
         assert!(word_at(&app, below).is_none());
@@ -2341,6 +2396,7 @@ mod popup_tests {
             app.editor().buf.pos(),
             app.cur().editor_scroll,
             app.cur().editor_hscroll,
+            1.0,
         );
         assert!(
             rect.y + rect.height <= caret.y,
@@ -2378,6 +2434,36 @@ mod popup_tests {
     fn no_popup_geometry_when_closed() {
         let app = App::default();
         assert!(popup_layout(&app, PANE).is_none());
+    }
+
+    #[test]
+    fn completion_popup_sizes_at_the_base_grid_but_anchors_to_the_zoomed_caret() {
+        // the popup's text does not zoom (its width stays put), while its
+        // anchor rides the zoomed caret cell (one cell right, one line
+        // below) — zoomed in, the popup still clears the bigger glyphs
+        let mut app = app_with_caret(0, 0);
+        app.cur_mut().editor_scroll = 0.0;
+        let (base, _, _) = popup_layout(&app, PANE).unwrap();
+        app.editor_zoom = 2.0;
+        let (zoomed, _, _) = popup_layout(&app, PANE).unwrap();
+        assert!(
+            (zoomed.width - base.width).abs() < 0.01,
+            "popup width does not zoom: {} vs {}",
+            base.width,
+            zoomed.width
+        );
+        let caret = pos_to_px(
+            app.editor().buf.pos(),
+            app.cur().editor_scroll,
+            app.cur().editor_hscroll,
+            app.editor_zoom,
+        );
+        assert!(
+            (zoomed.y - (caret.y + line_height(2.0) + 2.0)).abs() < 0.01,
+            "the popup hangs one ZOOMED line below the caret: {} vs {}",
+            zoomed.y,
+            caret.y + line_height(2.0) + 2.0
+        );
     }
 }
 
@@ -2465,19 +2551,19 @@ mod tests {
                                            // a click on row 9's text landed on row 8.
         let pos = px_to_pos(
             &app,
-            Point::new(GUTTER + 2.0 * char_width(), 3.7 * LINE_HEIGHT),
+            Point::new(GUTTER + 2.0 * char_width(1.0), 3.7 * LINE_HEIGHT),
         );
         assert_eq!(pos.row, 9, "top of row 9's cell");
         // a mid-cell click was already fine
         let pos = px_to_pos(
             &app,
-            Point::new(GUTTER + 2.0 * char_width(), 4.4 * LINE_HEIGHT),
+            Point::new(GUTTER + 2.0 * char_width(1.0), 4.4 * LINE_HEIGHT),
         );
         assert_eq!(pos.row, 9, "middle of row 9's cell");
         // and row 10's cell ([4.6, 5.6)) near its top — same lost line
         let pos = px_to_pos(
             &app,
-            Point::new(GUTTER + 2.0 * char_width(), 4.65 * LINE_HEIGHT),
+            Point::new(GUTTER + 2.0 * char_width(1.0), 4.65 * LINE_HEIGHT),
         );
         assert_eq!(pos.row, 10, "top of row 10's cell");
     }
@@ -2513,10 +2599,10 @@ mod tests {
         // cursor visually snaps to the line's last available position
         let app = App::with_source("hello\n\nworld".into());
         let y = 10.0; // inside row 0
-        let last_char = px_to_pos(&app, Point::new(GUTTER + 4.5 * char_width(), y));
+        let last_char = px_to_pos(&app, Point::new(GUTTER + 4.5 * char_width(1.0), y));
         assert_eq!(last_char, Pos { row: 0, col: 4 });
         for x in [5.01, 5.5, 100.0, 1000.0] {
-            let pos = px_to_pos(&app, Point::new(GUTTER + x * char_width(), y));
+            let pos = px_to_pos(&app, Point::new(GUTTER + x * char_width(1.0), y));
             assert_eq!(
                 pos,
                 Pos { row: 0, col: 5 },
@@ -2527,7 +2613,7 @@ mod tests {
 
     #[test]
     fn selection_bands_never_cover_cells_past_eol() {
-        let w = char_width();
+        let w = char_width(1.0);
         // same row, ending on the insert column (draw end col 5 = the
         // clamped exclusive end on "hello"): exactly cols 2..5 — through
         // the last char, no empty trailing cell
@@ -2537,6 +2623,7 @@ mod tests {
             0.0,
             0.0,
             400.0,
+1.0,
         );
         assert_eq!(rects.len(), 1);
         assert!((rects[0].x - (GUTTER + 2.0 * w)).abs() < 1e-4);
@@ -2549,6 +2636,7 @@ mod tests {
             0.0,
             0.0,
             400.0,
+1.0,
         );
         assert!(rects.is_empty(), "a click past EOL must not highlight");
 
@@ -2560,6 +2648,7 @@ mod tests {
             0.0,
             0.0,
             400.0,
+1.0,
         );
         assert_eq!(rects.len(), 3, "start row, mid rows, end row");
         assert!((rects[0].y).abs() < 1e-4);
@@ -2583,6 +2672,7 @@ mod tests {
             0.0,
             0.0,
             400.0,
+1.0,
         );
         assert_eq!(rects.len(), 1, "only the start row bands");
 
@@ -2595,6 +2685,7 @@ mod tests {
             0.0,
             hs,
             400.0,
+1.0,
         );
         assert_eq!(rects.len(), 1, "end-row cells are scrolled off-view");
     }
@@ -2705,7 +2796,7 @@ mod tests {
             // Lines are notches: 2 notches x 0.6em char_width in px
             (
                 mouse::ScrollDelta::Lines { x: 2.0, y: 0.0 },
-                -2.0 * char_width(),
+                -2.0 * char_width(1.0),
             ),
             // Pixels deltas pass through 1:1
             (mouse::ScrollDelta::Pixels { x: 80.0, y: 0.0 }, -80.0),
